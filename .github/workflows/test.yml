@@ -1,0 +1,46 @@
+# Tests the workflows in this repository before a version is released.
+name: Test
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [develop, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  workflows:
+    name: Workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lint the workflow files
+        # actionlint v1.7.12
+        run: >-
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/repo:ro" -w /repo
+          docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
+
+      - name: Test the branch and title rules
+        run: python3 tests/pr_rules.py
+
+      - name: Test the secret scan
+        run: python3 tests/secret_scan.py
+
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    with:
+      repo-type: library
+      working-directory: tests/example
