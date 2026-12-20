@@ -1,0 +1,166 @@
+# Checks shared by every project. It does not run on its own: each repository calls it.
+# This repository is public: no keys, addresses, domains or client names in here.
+name: Shared CI
+
+on:
+  workflow_call:
+    inputs:
+      repo-type:
+        description: "Repository type: deployable, library or prototype. Defines which branches each pull request accepts."
+        type: string
+        default: deployable
+      working-directory:
+        description: "Folder that contains package.json."
+        type: string
+        default: "."
+      build:
+        description: "Also run pnpm run build."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-rules:
+    name: PR rules
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check branches and title
+        # Pull request data comes in as variables, never pasted into the script:
+        # whoever opens the pull request controls the title and the branch name.
+        env:
+          REPO_TYPE: ${{ inputs.repo-type }}
+          BASE: ${{ github.base_ref }}
+          HEAD: ${{ github.head_ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          REPO: ${{ github.repository }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+
+          case "$REPO_TYPE:$BASE" in
+            deployable:develop | library:develop) accepted='feature/* fix/* renovate/* dependabot/* master' ;;
+            prototype:develop)  accepted='feature/* fix/* renovate/* dependabot/*' ;;
+            deployable:staging) accepted='develop master' ;;
+            deployable:master)  accepted='staging hotfix/*' ;;
+            library:master)     accepted='develop hotfix/*' ;;
+            deployable:* | library:* | prototype:*)
+              case "$BASE" in
+                staging | master) fail "A $REPO_TYPE repository does not use the $BASE branch." ;;
+              esac
+              echo "$BASE is not a protected branch: the source is not checked."
+              exit 0 ;;
+            *) fail "Unknown repository type \"$REPO_TYPE\". Use deployable, library or prototype." ;;
+          esac
+
+          valid=no
+          set -f
+          for pattern in $accepted; do
+            # shellcheck disable=SC2254
+            case "$HEAD" in $pattern) valid=yes ;; esac
+          done
+          set +f
+          [ "$valid" = yes ] || fail "$BASE does not accept \"$HEAD\". Accepted: $accepted."
+
+          # A long-lived branch only counts if it belongs to this repository, not to a fork with the same name.
+          case "$HEAD" in
+            develop | staging | master | hotfix/*)
+              [ "$HEAD_REPO" = "$REPO" ] || fail "The $HEAD branch comes from another repository." ;;
+          esac
+
+          # The squash merge turns the title into the commit message on develop.
+          if [ "$BASE" = develop ] && [ "$HEAD" != master ]; then
+            format='^(feat|fix|refactor|test|docs|chore)(\([A-Za-z0-9._-]+\))?!?: [^ ].*$'
+            [[ "$TITLE" =~ $format ]] || fail "The title must start with feat, fix, refactor, test, docs or chore. Example: feat(DP-12): add the API."
+          fi
+          echo "OK: $HEAD into $BASE."
+
+  quality:
+    name: Quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm, using the version in packageManager
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ${{ inputs.working-directory }}/package.json
+
+      - name: Install Node.js, using the version in engines
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.working-directory }}/package.json
+          cache: pnpm
+          cache-dependency-path: ${{ inputs.working-directory }}/pnpm-lock.yaml
+
+      - name: Install dependencies without running their scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Lint
+        run: pnpm run lint
+
+      - name: Type check
+        run: pnpm run typecheck
+
+      - name: Test
+        run: pnpm run test
+
+      - name: Build
+        if: inputs.build
+        run: pnpm run build
+
+  secrets:
+    name: Secrets
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the code with its full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Scan the code and its history for secrets
+        # gitleaks v8.30.1. It redacts the value and reports the file and line.
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/gitleaks.txt"
+          docker run --rm --network none -v "$GITHUB_WORKSPACE:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f \
+            git --no-banner --no-color --redact --verbose /repo 2>&1 | tee "$output"
+
+          # When git fails, gitleaks still exits with 0 and reports no leaks.
+          if grep -q ' ERR ' "$output" || ! grep -qE ' [1-9][0-9]* commits scanned' "$output"; then
+            echo "::error::The history could not be scanned, so there is no guarantee that it has no secrets."
+            exit 1
+          fi
+
+  dependencies:
+    name: Dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pnpm, using the version in packageManager
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ${{ inputs.working-directory }}/package.json
+
+      - name: Look for known high or critical vulnerabilities
+        working-directory: ${{ inputs.working-directory }}
+        run: pnpm audit --audit-level high
