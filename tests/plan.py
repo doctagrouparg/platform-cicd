@@ -25,7 +25,7 @@ class Project:
         outputs = self.folder / f"outputs{self.number}"
         env = {
             **self.github.env, **SECRETS, "CODE": str(code), "GITHUB_OUTPUT": str(outputs),
-            "ENVIRONMENT": environment, "VERSION": version, "EVENT": "workflow_dispatch",
+            "PROJECT": "shop", "ENVIRONMENT": environment, "VERSION": version, "EVENT": "workflow_dispatch",
             "REF": f"refs/heads/{BRANCH.get(environment, 'develop')}", "ACTOR": OWNER, "OWNER": OWNER, "DEPLOYERS": "",
             "COMMIT": self.origin.head(BRANCH.get(environment, "develop")), "PUBLISH_ONLY": "false", **changes,
         }
@@ -122,6 +122,8 @@ def who_and_what(folder):
     rejects("the owner, if the list leaves them out", project.plan(*production, DEPLOYERS="other"), "is not allowed")
     accepts("another person in staging", project.plan("staging", ACTOR="other"))
 
+    for name in ("", "Shop", "shop api", "../shop", "-shop", "shop;id", "shop/staging", "shop\n::warning::x"):
+        rejects(f"the project {name!r}", project.plan("develop", PROJECT=name), "is not the name of a project")
     rejects("an environment without its secrets", project.plan("develop", VPS_HOST="false", VPS_SSH_KEY="false"),
             "The develop environment does not have VPS_HOST, VPS_SSH_KEY.")
     accepts("only publishing, without secrets",

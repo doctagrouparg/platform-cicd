@@ -3,13 +3,16 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 
-from common import Rejected, check_launch, output, run, service_name, setting, summary
+from common import Rejected, check_launch, image_name, output, project_name, run, service_name, setting, summary
 
+# Where server/install.py leaves the program that deploys.
+PROGRAM = "/usr/local/lib/platform-cicd/receiver.py"
 # What ssh says, and what it means. The message of ssh is not shown: it has the address of the server.
 FATAL = {
     r"host key|HOST IDENTIFICATION": "The server is not the one in VPS_KNOWN_HOSTS, so nothing was sent. If it was "
@@ -23,7 +26,7 @@ FATAL = {
 class Server:
     """The connection. It only accepts the identity in VPS_KNOWN_HOSTS, and it does not forward anything."""
 
-    def __init__(self, folder):
+    def __init__(self, folder, project, environment):
         host, user, port = setting("VPS_HOST"), setting("VPS_USER"), setting("VPS_PORT", "22")
         key, known = setting("VPS_SSH_KEY"), setting("VPS_KNOWN_HOSTS")
         if not (host and user and key and known):
@@ -42,8 +45,9 @@ class Server:
         }
         self.command = ["ssh", "-F", "/dev/null", "-T", "-p", port, "-l", user,
                         *(part for name, value in options.items() for part in ("-o", f"{name}={value}")), "--", host]
+        self.program = ["/usr/bin/python3", "-I", PROGRAM, project, environment]
 
-    def order(self, text):
+    def order(self, *parts):
         """Sends the order until the server answers how it ended.
 
         If the connection is lost, the same order is sent again. The server does one at a time, and if it had
@@ -51,7 +55,7 @@ class Server:
         """
         received = False
         for wait in (1, 2, 4, 8, 12, None):
-            answer, heard, code, error = self.send(text)
+            answer, heard, code, error = self.send(parts)
             received = received or heard
             if answer is not None:
                 return answer
@@ -69,10 +73,12 @@ class Server:
                        "back to the previous version. Launch this again to know how it ended." if received else
                        "The server does not answer: check VPS_HOST, and that it is on. Nothing was changed.")
 
-    def send(self, text):
+    def send(self, parts):
         """Returns the final answer, whether the server said anything, and how ssh ended."""
         last, answer = None, None
-        with subprocess.Popen([*self.command, text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        # On the other side there is a shell. Quoted, it does not take any part of the order as its own.
+        command = shlex.join([*self.program, *parts])
+        with subprocess.Popen([*self.command, command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, encoding="utf-8", errors="replace") as process:
             for line in process.stdout:
                 try:
@@ -96,19 +102,18 @@ def short(version):
     return version["tag"].split("-", 1)[1]
 
 
-def deploy(server, environment, service):
-    image = setting("IMAGE_DIGEST")
-    done = server.order(f"deploy {service} {image}")
+def deploy(server, environment, repository):
+    done = server.order("deploy", f"{image_name(repository)}@{setting('IMAGE_DIGEST')}")
     print(f"{done['version']['tag']} is running in {environment}.")
     return done
 
 
-def rollback(server, environment, service):
+def rollback(server, environment, repository):
     """Only goes back to a version that already ran well there. If it cannot tell which one, it changes nothing."""
     asked = setting("VERSION")
     if not asked or not setting("REASON"):
         raise Rejected("Write which version to go back to, and why: the reason stays in the record.")
-    versions = server.order(f"status {service}")
+    versions = server.order("status", service_name(repository))
     summary([(version["tag"], "running" if version["running"] else f"since {version['since']}")
              for version in versions], f"Versions in {environment}")
     there = "; ".join(version["tag"] + (" (running)" if version["running"] else "") for version in versions)
@@ -122,7 +127,7 @@ def rollback(server, environment, service):
         raise Rejected(f'More than one is "{asked}". Write the whole tag. {there}')
     if found[0]["running"]:
         raise Rejected(f"{found[0]['tag']} is already running. {there}")
-    done = server.order(f"rollback {service} {found[0]['image'].split('@')[1]}")
+    done = server.order("rollback", found[0]["image"])
     print(f"{done['version']['tag']} is running again in {environment}.")
     version = done["version"]
     for name in ("version", "commit", "tree"):
@@ -137,7 +142,7 @@ def main():
     check_launch(environment)
     with tempfile.TemporaryDirectory() as folder:
         done = {"deploy": deploy, "rollback": rollback}[action](
-            Server(folder), environment, service_name(setting("REPO")))
+            Server(folder, project_name(), environment), environment, setting("REPO"))
     if done["previous"]:
         output("previous", short(done["previous"]))
         output("previous-digest", done["previous"]["image"].split("@")[1])
