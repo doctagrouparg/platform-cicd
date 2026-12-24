@@ -1,0 +1,6 @@
+# Security linter of the workflows.
+rules:
+  # It prefers $/ over ./ to call a workflow of this repository. For a workflow, GitHub documents that both take it
+  # from the same commit, and actionlint only checks the inputs of the calls that use ./
+  self-repository:
+    disable: true
