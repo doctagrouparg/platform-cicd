@@ -10,7 +10,7 @@ GitHub Actions workflows shared by every project. They are fixed here once, and 
 | [`deploy.yml`](#deploy) | Checks, builds, publishes and deploys an environment | A person |
 | [`rollback.yml`](#go-back) | Goes back to a version that already ran there | A person |
 
-A `deployable` repository has the three files. A `library` or a `prototype` only has `ci.yml`. Coming from 1.0.0? See [what changes](#coming-from-100).
+A `deployable` repository has the three files. A `library` or a `prototype` only has `ci.yml`. Coming from [2.0.0](#coming-from-200) or from [1.0.0](#coming-from-100)? See what changes.
 
 ## Check each pull request
 
@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v2.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v3.0.0
     with:
       repo-type: deployable
 ```
@@ -118,8 +118,10 @@ concurrency:
 
 jobs:
   deploy:
-    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v2.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v3.0.0
     with:
+      # The name of its folder in /opt, on the server.
+      project: shop
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
     # One by one, although they are in the environment: a secret that is not here arrives empty.
@@ -144,12 +146,13 @@ What it does, in order. If something fails, the next steps do not run:
 2. In `production`, checks that the content of the tag is one that was deployed well in `staging`. For a hotfix, checks that its correction was deployed well in `develop`, over a version that was validated. It compares the content (the Git tree) and not the commit, which changes with each merge.
 3. Runs the same checks as a pull request, on that exact code.
 4. Checks that the images in the Dockerfile are pinned by digest, builds the image and publishes it in `ghcr.io/doctagrouparg/<repository>`. A tag is never written twice.
-5. Connects to the server, after checking its identity, and sends it the service and the digest.
+5. Connects to the server, after checking its identity, and tells it which image to run.
 6. The server downloads the image, runs the migrations, replaces the containers and waits for their health check. If the new version is not healthy, it starts the previous one again and the run ends in red.
 7. Leaves the [record](#the-record), also if it failed.
 
 | Input | Values | Default |
 | --- | --- | --- |
+| `project` | The name of its folder in `/opt`, on the server. All the repositories of a project use the same one | Required |
 | `environment` | `develop`, `staging` or `production` | Required |
 | `version` | Only in `production`, and required there: `vX.Y.Z` | — |
 | `working-directory` | Folder that contains `package.json`. It is also the build context | `.` |
@@ -216,8 +219,9 @@ concurrency:
 
 jobs:
   rollback:
-    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v2.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v3.0.0
     with:
+      project: shop
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
       reason: ${{ inputs.reason }}
@@ -257,7 +261,7 @@ Once per server, install Docker Engine and its Compose plugin, 2.24 or later. It
 2. On the server, authorize it. `shop` is the name of the folder in `/opt`, and the key is the content of `shop-staging.pub`:
 
    ```sh
-   git clone --depth 1 --branch v2.0.0 https://github.com/doctagrouparg/platform-cicd.git
+   git clone --depth 1 --branch v3.0.0 https://github.com/doctagrouparg/platform-cicd.git
    sudo python3 platform-cicd/server/install.py shop staging --key "ssh-ed25519 AAAA…"
    ```
 
@@ -272,7 +276,13 @@ Once per server, install Docker Engine and its Compose plugin, 2.24 or later. It
 
 To change a key, or to update the program, do step 2 again: the previous key stops working, and the other environments do not notice.
 
-**What a key can do.** Whoever has it can only ask for three things: deploy a digest, go back to a version that is already there, or see which ones there are. The server always runs the same program, [`receiver.py`](server/receiver.py), and the key fixes the project and the environment. There is no terminal, no other command, no files and no tunnels.
+**What a key can do.** It is an ordinary SSH key: whoever has it opens a session as `gh-deploy`. That user operates Docker, which is the same as being the administrator of the server, so **the key of one environment reaches everything on its server**, also the other environments, the other projects and their data. Because of that:
+
+- Production goes on a server of its own.
+- The key is only in its GitHub environment, limited to its branch. Whoever can merge into that branch can get to it, so review what goes in.
+- If a key may have leaked, change it, and check the server as well: whoever used it may have left another way in.
+
+GitHub only uses it to run [`receiver.py`](server/receiver.py), which does three things: deploy an image, go back to a version that is already there, and say which ones there are.
 
 **What it leaves on the server**, in `/opt/<project>/<environment>/`:
 
@@ -317,9 +327,15 @@ services:
 - **What it needs.** What is in `depends_on`, like a database, is started if it was stopped, and it is never recreated. It has to keep running: something that runs once and ends does not go there.
 - **Restart.** `unless-stopped`, so everything comes back with the server.
 
+## Coming from 2.0.0
+
+- In `ci.yml`, only the version changes.
+- In `deploy.yml` and `rollback.yml`, also add `project`. GitHub now says in each order which project and environment it is for, because the key no longer does.
+- On each server, do step 2 of [how to prepare it](#prepare-a-server) again: the key becomes an ordinary one.
+
 ## Coming from 1.0.0
 
-In `ci.yml`, change `v1.0.0` for `v2.0.0`. The inputs and the names of the checks are the same, so the rules in GitHub still work. What changes is what each branch accepts:
+In `ci.yml`, change `v1.0.0` for `v3.0.0`. The inputs and the names of the checks are the same, so the rules in GitHub still work. What changes is what each branch accepts:
 
 | Before | Now |
 | --- | --- |
@@ -341,7 +357,7 @@ And in a `deployable` repository:
 2. `Test` lints the workflows, runs the cases in `tests/` and runs the CI on `tests/example`.
 3. If the version changes, also change it in the examples of this file.
 4. Open a pull request from `develop` to `master`.
-5. Tag the version on `master`: `v2.0.1` for a fix, `v2.1.0` for an addition and `v3.0.0` when projects have to change something. A tag is never moved.
+5. Tag the version on `master`: `v3.0.1` for a fix, `v3.1.0` for an addition and `v4.0.0` when projects have to change something. A tag is never moved.
 
 The logic is in `scripts/`, which runs on GitHub, and in `server/`, which runs on each server. Both are plain Python, without dependencies. A change in `server/` only arrives when `install.py` is run again.
 

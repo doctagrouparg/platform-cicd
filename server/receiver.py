@@ -1,8 +1,11 @@
 #!/usr/bin/python3 -I
-"""The only thing a deployment key can do on a server: deploy a version, go back to one, or say what there is.
+"""What a server does with each order of GitHub: deploy a version, go back to one, or say what there is.
 
-The key brings the project and the environment, fixed in authorized_keys. GitHub only says which service and which
-digest: that order is compared with a fixed format, and it is never executed.
+    receiver.py shop staging deploy ghcr.io/owner/shop-api@sha256:...
+    receiver.py shop staging rollback ghcr.io/owner/shop-api@sha256:...
+    receiver.py shop staging status shop-api
+
+An order with any other format is rejected, and nothing is changed.
 
     /opt/<project>/<environment>/   compose file and .env    written by whoever prepares the server
                                     deployment.env           the image of each service, written here
@@ -23,9 +26,11 @@ import time
 import traceback
 
 ROOT = pathlib.Path("/opt")
-DIGEST = r"sha256:[0-9a-f]{64}"
 SERVICE = r"[a-z0-9][a-z0-9._-]{0,99}"
-ORDER = re.compile(rf"(?P<action>deploy|rollback) (?P<service>{SERVICE}) (?P<digest>{DIGEST})|status (?P<of>{SERVICE})")
+# The service is the last part of the image, which is the name of its repository.
+IMAGE = rf"[a-z0-9][a-z0-9.:/_-]*/(?P<service>{SERVICE})@sha256:[0-9a-f]{{64}}"
+ORDER = re.compile(r"(?P<project>[a-z0-9][a-z0-9-]*) (?P<environment>develop|staging|production) "
+                   rf"(?:(?P<action>deploy|rollback) (?P<image>{IMAGE})|status (?P<of>{SERVICE}))")
 LABEL = "io.github.doctagrouparg.platform-cicd"
 # How many versions of each service stay on the server, counting the one that is running.
 KEEP = 3
@@ -85,8 +90,8 @@ def has_check(health):
 class Environment:
     """A project in an environment: its folder, its containers and the versions of its services."""
 
-    def __init__(self, project, name, registry=""):
-        self.project, self.name, self.registry = f"{project}-{name}", name, registry
+    def __init__(self, project, name):
+        self.project, self.name = f"{project}-{name}", name
         self.folder = ROOT / project / name
         self.variables, self.history = self.folder / "deployment.env", self.folder / "deployments.json"
         self.turn = None
@@ -398,20 +403,21 @@ def main():
     if sys.argv[1:] == ["--recover-all"]:
         return recover_all()
 
-    project, name, registry = sys.argv[1:]
-    environment = Environment(project, name, registry)
-    order = ORDER.fullmatch(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+    order = ORDER.fullmatch(" ".join(sys.argv[1:]))
+    if not order:
+        github.tell(failed="The order was not understood. Nothing was changed.")
+        sys.exit(1)
+    environment = Environment(order["project"], order["environment"])
     try:
-        if not order:
-            raise Failed("The order was not understood. Nothing was changed.")
         if not environment.folder.is_dir():
-            raise Failed(f"This server has nothing prepared for {environment.project}.")
+            raise Failed(f"This server has nothing prepared for {environment.project}. Check the project that the "
+                         "workflow says, or prepare it with install.py. Nothing was changed.")
         if order["of"]:
             return github.tell(done=environment.status(order["of"]))
         say(f"Order received: {order['action']} {order['service']} in {environment.project}.")
         environment.take_turn()
         action = environment.deploy if order["action"] == "deploy" else environment.rollback
-        github.tell(done=action(order["service"], f"{registry}/{order['service']}@{order['digest']}"))
+        github.tell(done=action(order["service"], order["image"]))
     except Failed as reason:
         github.tell(failed=str(reason))
         sys.exit(1)

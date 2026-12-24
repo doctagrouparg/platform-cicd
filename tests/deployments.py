@@ -12,6 +12,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import socket
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from helpers import OWNER, ROOT, Report, rejected, script
 NAME, REGISTRY_NAME = "pcicd-test-server", "pcicd-test-registry"
 # registry:3.1.5
 REGISTRY_IMAGE = "registry@sha256:4462e9291b968e7103f505f94c7613450e6939a5e74809470b3984353f116e8e"
+PROGRAM = "/usr/bin/python3 -I /usr/local/lib/platform-cicd/receiver.py"
 BRANCH = {"develop": "develop", "staging": "staging", "production": "master"}
 # It is in the .env of every service, and they all print it. It cannot get to GitHub.
 PASSWORD = "do-not-show-me"
@@ -124,8 +126,9 @@ class Server:
         return done
 
     def install(self, project, environment, key, check=True):
-        return self.shell("python3 /srv/server/install.py {} {} --registry {}/{} --key '{}'".format(
-            project, environment, self.registry, OWNER, key), check=check)
+        # Some servers have a stricter umask than the usual one.
+        return self.shell(f"umask 077 && python3 /srv/server/install.py {project} {environment} --key '{key}'",
+                          check=check)
 
     def log_in(self, password):
         login = {"auths": {self.registry: {"auth": base64.b64encode(f"server:{password}".encode()).decode()}}}
@@ -163,8 +166,8 @@ class Server:
 class Launcher:
     """Runs the scripts of an environment with the variables that the workflows give them."""
 
-    def __init__(self, server, folder, environment):
-        self.server, self.folder, self.environment = server, folder, environment
+    def __init__(self, server, folder, project, environment):
+        self.server, self.folder, self.project, self.environment = server, folder, project, environment
         self.new_key()
 
     def new_key(self):
@@ -176,9 +179,9 @@ class Launcher:
         outputs = self.folder / f"outputs{next(execution)}"
         outputs.touch()
         result = script(name, {
-            "ENVIRONMENT": self.environment, "REPO": f"{OWNER}/{repository}", "EVENT": "workflow_dispatch",
+            "PROJECT": self.project, "ENVIRONMENT": self.environment, "REPO": f"{OWNER}/{repository}",
             "REF": f"refs/heads/{BRANCH[self.environment]}", "ACTOR": OWNER, "OWNER": OWNER, "RETRY_SECONDS": "0.5",
-            "REGISTRY": self.server.registry, "GITHUB_OUTPUT": str(outputs),
+            "EVENT": "workflow_dispatch", "REGISTRY": self.server.registry, "GITHUB_OUTPUT": str(outputs),
             "GITHUB_STEP_SUMMARY": str(self.folder / "summary.md"), **env,
         }, *arguments)
         return result, dict(line.split("=", 1) for line in outputs.read_text().splitlines())
@@ -214,12 +217,12 @@ class Launcher:
         return self.launch("server.py", repository, "rollback",
                            **{**self.connection(), "VERSION": version, "REASON": reason, **changes})
 
-    def raw(self, *arguments, options=()):
-        """Someone who has the key, and uses it by hand."""
+    def by_hand(self, command):
+        """Someone who has the key, and uses it without the scripts."""
         return subprocess.run(
             ["ssh", "-F", "/dev/null", "-i", self.key, "-p", str(self.server.port), "-o", "BatchMode=yes",
              "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "-o", "LogLevel=ERROR", *options, "gh-deploy@localhost", "--", *arguments],
+             "-o", "LogLevel=ERROR", "gh-deploy@localhost", "--", command],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
 
 
@@ -249,16 +252,15 @@ def untouched(name, server, *projects):
 def prepare_the_server(server, develop, staging, other):
     said = server.prepare("shop", "develop", develop.public).stdout
     report.check("prepares an environment, and says what is missing", "shop-develop is ready" in said
-                 and f"docker login {server.registry}" in said, said)
+                 and "docker login ghcr.io" in said, said)
     server.prepare("shop", "staging", staging.public)
     server.prepare("other", "develop", other.public)
     lines = server.shell("cat ~gh-deploy/.ssh/authorized_keys").stdout.splitlines()
-    report.check("each key only runs the program, with its project and its environment", len(lines) == 3 and all(
-        re.fullmatch(r'restrict,command="/usr/bin/python3 -I /usr/local/lib/platform-cicd/receiver.py '
-                     r'\S+ \S+ \S+" ssh-ed25519 \S+ \S+', line) for line in lines), *lines)
-    report.check("whoever deploys cannot change what their key can do", server.shell(
-        "runuser -u gh-deploy -- sh -c 'echo x >> ~/.ssh/authorized_keys || echo x > ~/.ssh/x "
-        "|| echo x > /usr/local/lib/platform-cicd/receiver.py'", check=False).returncode != 0)
+    report.check("each environment has a key of its own, and nothing else in its line", lines == [
+        f"{develop.public} shop-develop", f"{staging.public} shop-staging", f"{other.public} other-develop"], *lines)
+    session = develop.by_hand("id -un && docker version --format '{{.Server.Os}}'")
+    report.check("it is an ordinary key: it opens a session of gh-deploy, who operates Docker",
+                 session.stdout.split() == ["gh-deploy", "linux"], session.stdout, session.stderr)
 
     before = server.shell("cat ~gh-deploy/.ssh/authorized_keys").stdout
     private = develop.key.read_text()
@@ -324,51 +326,40 @@ def build_an_image(server, develop, *_):
                  result.stdout)
 
 
-def what_a_key_can_do(server, develop, *_):
-    digest = "sha256:" + "a" * 64
+def what_the_program_understands(server, develop, *_):
+    image = f"{server.registry}/{OWNER}/shop-api@sha256:" + "a" * 64
     orders = [
-        "", "id", "sh", "deploy", f"deploy shop-api {digest}; touch /tmp/INJECTED", f"deploy shop-api {digest} x",
-        f"deploy shop-api\n{digest}", f"deploy shop-api {digest}\ntouch /tmp/INJECTED", f" deploy shop-api {digest}",
-        f"deploy $(touch /tmp/INJECTED) {digest}", f"deploy `touch${{IFS}}/tmp/INJECTED` {digest}",
-        f"deploy ../../other/develop {digest}", f"deploy /etc/passwd {digest}", f"deploy -v {digest}",
-        f"deploy SHOP-API {digest}", "deploy shop-api sha256:" + "A" * 64, "deploy shop-api sha256:" + "a" * 63,
-        "deploy shop-api latest", f"deploy shop-api busybox@{digest}", f"deploy shop-api {digest} --privileged",
-        f"deploy staging shop-api {digest}", "status shop-api; id", "status", "status shop-api shop-web",
-        f"rollback shop-api {digest} && id", "--recover-all", "a" * 20000,
+        "", "id", "shop", "shop develop", "shop develop deploy", "shop develop status", "shop develop restart shop-api",
+        f"deploy {image}", f"shop qa deploy {image}", f"Shop develop deploy {image}", f"../shop develop deploy {image}",
+        f"shop develop deploy {image} x", f"shop develop deploy  {image}", f" shop develop deploy {image}",
+        f"shop develop deploy\n{image}", f"shop develop deploy {image}\ntouch /tmp/INJECTED",
+        f"shop develop deploy {image}; touch /tmp/INJECTED", f"shop develop deploy $(touch /tmp/INJECTED){image}",
+        f"shop develop deploy --privileged/{image}", f"shop develop deploy {image.split('/')[-1]}",
+        f"shop develop deploy {image[:-1]}", f"shop develop deploy {image.upper()}",
+        f"shop develop deploy {image.split('@')[0]}", f"shop develop deploy {image.split('@')[0]}:latest",
+        f"shop develop rollback {image} && id", "shop develop status shop-api; id", "shop develop status shop-api web",
+        "--recover-all shop", "a" * 20000,
     ]
-    answers = {order: develop.raw(order) for order in orders}
     refusal = json.dumps({"failed": "The order was not understood. Nothing was changed."})
+    answers = {order: develop.by_hand(f"{PROGRAM} {shlex.quote(order)}") for order in orders}
     wrong = {order: answer.stdout + answer.stderr for order, answer in answers.items()
              if (answer.returncode, answer.stdout.strip()) != (1, refusal)}
     report.check(f"does not understand {len(orders)} orders with another format", not wrong, wrong)
-    injected = server.shell("ls /tmp/INJECTED ~gh-deploy/INJECTED /opt/shop/develop/INJECTED", check=False).stdout
-    report.check("and executes nothing of them", not injected, injected)
 
-    local, remote = free_port(), free_port()
-    secret = develop.folder / "copied"
-    copy = subprocess.run(["scp", "-F", "/dev/null", "-i", develop.key, "-P", str(server.port), "-o", "BatchMode=yes",
-                           "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-                           "gh-deploy@localhost:/opt/other/develop/.env", secret], capture_output=True, text=True)
-    report.check("does not copy files", copy.returncode != 0 and not secret.exists(), copy.stderr)
-    sftp = develop.raw("sftp", options=["-s"])
-    report.check("does not open SFTP", "not understood" in sftp.stdout, sftp.stdout, sftp.stderr)
-    terminal = develop.raw(options=["-tt"])
-    report.check("does not open a terminal", "PTY allocation request failed" in terminal.stderr
-                 and terminal.returncode != 0, terminal.returncode, terminal.stdout, terminal.stderr)
-    tunnel = subprocess.Popen(
-        ["ssh", "-F", "/dev/null", "-i", develop.key, "-p", str(server.port), "-o", "BatchMode=yes", "-N",
-         "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "-L", f"{local}:localhost:22",
-         "gh-deploy@localhost"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    time.sleep(2)
-    with contextlib.suppress(OSError), socket.create_connection(("localhost", local), 5) as probe:
-        probe.settimeout(5)
-        heard = probe.recv(20)
-    tunnel.kill()
-    said = tunnel.communicate()[1]
-    report.check("does not open a tunnel", "heard" in locals() and heard == b"" and "prohibited" in said, said)
-    back = develop.raw(options=["-N", "-o", "ExitOnForwardFailure=yes", "-R", f"{remote}:localhost:22"])
-    report.check("does not open a tunnel back", back.returncode == 255 and "forwarding failed" in back.stderr,
-                 back.stderr)
+    digest = image.split("@")[1]
+    for name, project in {"a command": "shop; touch /tmp/INJECTED;", "a path": "../shop", "nothing": ""}.items():
+        outcome = develop.deploy(digest, PROJECT=project)
+        report.check(f"GitHub does not send {name} as the project", bad(outcome, "is not the name of a project")
+                     and "server |" not in text(outcome), text(outcome))
+    outcome = develop.deploy("sha256:$(touch /tmp/INJECTED)`touch /tmp/INJECTED`;touch /tmp/INJECTED")
+    report.check("what it sends gets there as it is, without the shell of the server reading it",
+                 bad(outcome, "The order was not understood"), text(outcome))
+    report.check("and nothing was executed", server.shell("ls /tmp/INJECTED", check=False).returncode != 0)
+    for name, changes in {"another project": {"PROJECT": "stock"},
+                          "production": {"ENVIRONMENT": "production", "REF": "refs/heads/master"}}.items():
+        outcome = develop.deploy(digest, **changes)
+        report.check(f"says that the server has nothing for {name}", bad(
+            outcome, "This server has nothing prepared for", "Nothing was changed."), text(outcome))
 
 
 def a_version_after_another(server, develop, staging, other):
@@ -574,7 +565,8 @@ def lost_connections(server, develop, *_):
         order = subprocess.Popen(
             ["ssh", "-F", "/dev/null", "-i", develop.key, "-p", str(server.port), "-o", "BatchMode=yes",
              "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "gh-deploy@localhost",
-             f"deploy shop-api {digest}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+             f"{PROGRAM} shop develop deploy {server.registry}/{OWNER}/shop-api@{digest}"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         wait(server.changing, 30)
         cut()
         order.wait()
@@ -676,13 +668,14 @@ def the_identity_and_the_keys(server, develop, staging, *_):
     report.check("the new key deploys", good(outcome) and server.version() == "rotated", text(outcome))
     outcome = develop.deploy(digest, VPS_SSH_KEY=old.read_text())
     report.check("the old one does not", bad(outcome, "does not accept VPS_SSH_KEY"), text(outcome))
-    report.check("and the one of staging still works", staging.raw("status shop-api").returncode == 0)
+    report.check("and the one of staging still works", staging.by_hand(
+        f"{PROGRAM} shop staging status shop-api").returncode == 0)
     report.check("nothing was left in the middle, and nothing was injected", not server.changing()
                  and server.shell("ls /tmp/INJECTED", check=False).returncode != 0)
 
 
-CASES = [prepare_the_server, build_an_image, what_a_key_can_do, a_version_after_another, versions_that_fail, going_back,
-         lost_connections, two_at_once, the_identity_and_the_keys]
+CASES = [prepare_the_server, build_an_image, what_the_program_understands, a_version_after_another, versions_that_fail,
+         going_back, lost_connections, two_at_once, the_identity_and_the_keys]
 
 
 def main():
@@ -690,7 +683,8 @@ def main():
         folder = pathlib.Path(temporary).resolve()
         server = Server(folder)
         try:
-            launchers = [Launcher(server, folder, environment) for environment in ("develop", "staging", "develop")]
+            launchers = [Launcher(server, folder, *where) for where in (
+                ("shop", "develop"), ("shop", "staging"), ("other", "develop"))]
             for case in CASES:
                 print(f"-- {case.__name__.replace('_', ' ')}", flush=True)
                 case(server, *launchers)
