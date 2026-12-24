@@ -1,0 +1,59 @@
+# An environment for the tests, with the services of two repositories: shop-api and shop-web.
+x-service: &service
+  restart: unless-stopped
+  env_file: .env
+  volumes:
+    - data:/data
+  healthcheck:
+    test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:3000/ready"]
+    interval: 1s
+    timeout: 2s
+    retries: 12
+
+services:
+  api:
+    <<: *service
+    image: ${SHOP_API_IMAGE:-not-deployed}
+    depends_on: [database]
+
+  worker:
+    <<: *service
+    image: ${SHOP_API_IMAGE:-not-deployed}
+    command: worker
+
+  migrate:
+    image: ${SHOP_API_IMAGE:-not-deployed}
+    command: migrate
+    profiles: [migrate]
+    env_file: .env
+    volumes:
+      - data:/data
+    depends_on: [database]
+
+  # It is only started by hand.
+  console:
+    <<: *service
+    image: ${SHOP_API_IMAGE:-not-deployed}
+    profiles: [tools]
+
+  web:
+    <<: *service
+    image: ${SHOP_WEB_IMAGE:-not-deployed}
+
+  unchecked:
+    image: ${SHOP_UNCHECKED_IMAGE:-not-deployed}
+
+  # Stands in for a database: nobody deploys it, but the others need it.
+  database:
+    # busybox:1.37
+    image: busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+    restart: unless-stopped
+    command: sh -c 'chmod 777 /data; trap "exit 0" TERM; sleep infinity & wait'
+    volumes:
+      - data:/data
+    healthcheck:
+      test: [CMD, "true"]
+      interval: 1s
+
+volumes:
+  data:
