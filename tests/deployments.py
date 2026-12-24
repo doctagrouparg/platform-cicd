@@ -282,6 +282,8 @@ def prepare_the_server(server, develop, staging, other):
 
 def build_an_image(server, develop, *_):
     result, outputs = develop.build("built", version="1.5.0", RUN_NUMBER="900")
+    if result.returncode:
+        raise RuntimeError(text((result, outputs)))
     commit = hashlib.sha1(b"built").hexdigest()
     tag = f"{server.registry}/{OWNER}/shop-api:develop-1.5.0-{commit[:7]}-900"
     shown = run("docker", "buildx", "imagetools", "inspect", tag, "--format", "{{json .}}",
