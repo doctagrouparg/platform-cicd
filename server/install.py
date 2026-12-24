@@ -32,12 +32,9 @@ def read_arguments():
     parser.add_argument("project", help="the name of its folder in /opt")
     parser.add_argument("environment", choices=["develop", "staging", "production"])
     parser.add_argument("--key", required=True, help="the public key: what the .pub file has")
-    parser.add_argument("--registry", default="ghcr.io/doctagrouparg", help="where its images are")
     options = parser.parse_args()
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", options.project):
         stop("the project only has lowercase letters, numbers and hyphens.")
-    if not re.fullmatch(r"[a-z0-9.:/_-]+", options.registry):
-        stop("the registry is written like ghcr.io/owner.")
     if not KEY.fullmatch(options.key.strip()):
         stop("the key is not a public key. It is the only line of the .pub file.")
     return options
@@ -53,8 +50,8 @@ def check_server():
         stop("Docker Compose 2.24 or later is needed.")
 
 
-def authorize(home, name, key, command):
-    """The line that ties the key to this project and environment. Its last word says which line it is."""
+def authorize(home, name, key):
+    """An ordinary key: whoever has it can open a session. The last word of its line says whose it is."""
     file = home / ".ssh" / "authorized_keys"
     lines = file.read_text(encoding="utf-8").splitlines() if file.exists() else []
     others = [line for line in lines if line.split()[-1:] != [name]]
@@ -63,15 +60,15 @@ def authorize(home, name, key, command):
         stop(f"that key is already the one of {taken}. Each environment has its own.")
     file.parent.mkdir(mode=0o755, exist_ok=True)
     draft = file.with_name("authorized_keys.new")
-    draft.write_text("\n".join([*others, f'restrict,command="{command}" {key} {name}']) + "\n", encoding="utf-8")
-    # It belongs to root: whoever deploys cannot give more permissions to their own key.
-    draft.chmod(0o644)
+    draft.write_text("\n".join([*others, f"{key} {name}"]) + "\n", encoding="utf-8")
     os.replace(draft, file)
 
 
 def main():
     options = read_arguments()
     check_server()
+    # What root leaves here, the user of the deployments has to be able to read.
+    os.umask(0o022)
     name = f"{options.project}-{options.environment}"
     source = pathlib.Path(__file__).resolve().with_name("receiver.py")
 
@@ -83,8 +80,7 @@ def main():
 
     home = pathlib.Path(run("getent", "passwd", USER, capture_output=True).stdout.split(":")[5])
     kind, value = KEY.fullmatch(options.key.strip()).groups()
-    authorize(home, name, f"{kind} {value}",
-              f"/usr/bin/python3 -I {PROGRAM} {options.project} {options.environment} {options.registry}")
+    authorize(home, name, f"{kind} {value}")
 
     PROGRAM.parent.mkdir(parents=True, exist_ok=True)
     draft = PROGRAM.with_name("receiver.py.new")
@@ -117,8 +113,7 @@ WantedBy=multi-user.target
 
     print(f"{name} is ready to receive deployments in {folder}.")
     if not (home / ".docker" / "config.json").exists():
-        host = options.registry.split("/")[0]
-        print(f"Missing: the credential of the registry, with sudo -u {USER} -H docker login {host}")
+        print(f"Missing: the credential of the registry, with sudo -u {USER} -H docker login ghcr.io")
     identity = pathlib.Path("/etc/ssh/ssh_host_ed25519_key.pub")
     if identity.exists():
         print("VPS_KNOWN_HOSTS is this line, with the same address as VPS_HOST. If the port is not 22, it is "

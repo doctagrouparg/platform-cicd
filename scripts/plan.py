@@ -1,7 +1,7 @@
 """Decides whether a deployment can go on, and which commit it builds. Nothing is built before this."""
 import re
 
-from common import Rejected, Repository, check_launch, output, run, setting
+from common import Rejected, Repository, check_launch, output, project_name, run, setting
 from github import GitHub
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
@@ -16,8 +16,9 @@ def check_version(environment, version):
         raise Rejected(f'"{version}" is not a version. Production needs the tag to deploy, like v1.5.0.')
 
 
-def check_secrets(environment):
-    """Better to know it now than after building. Only whether each one has a value gets here."""
+def check_server(environment):
+    """Better to know it now than after building. Of each secret, only whether it has a value gets here."""
+    project_name()
     missing = [name for name in SECRETS if setting(name) != "true"]
     if missing:
         raise Rejected(f"The {environment} environment does not have {', '.join(missing)}. Add them in Settings, "
@@ -107,7 +108,7 @@ def main():
     check_launch(environment)
     check_version(environment, version)
     if setting("PUBLISH_ONLY") != "true":
-        check_secrets(environment)
+        check_server(environment)
 
     repository, commit = Repository(setting("CODE", ".")), setting("COMMIT")
     if environment == "production":

@@ -6,6 +6,10 @@ name: Shared rollback
 on:
   workflow_call:
     inputs:
+      project:
+        description: "The name of the project: the one of its folder in /opt, on the server."
+        type: string
+        required: true
       environment:
         description: "develop, staging or production. It is launched from its branch: develop, staging or master."
         type: string
@@ -24,7 +28,7 @@ on:
       VPS_USER:
         description: "User that receives the deployments."
       VPS_SSH_KEY:
-        description: "Private key. On the server it can only deploy this project to this environment."
+        description: "Private key of that user. Each environment has its own."
       VPS_KNOWN_HOSTS:
         description: "Identity of the server, as a line of known_hosts."
 
@@ -63,6 +67,7 @@ jobs:
         id: rollback
         # What a person writes comes in as variables, never pasted into the script.
         env:
+          PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
           VERSION: ${{ inputs.version }}
           REASON: ${{ inputs.reason }}

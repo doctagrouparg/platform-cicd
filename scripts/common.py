@@ -65,6 +65,15 @@ def service_name(repository):
     return repository.split("/")[-1].lower()
 
 
+def project_name():
+    """The one of its folder in /opt, on the server. Each repository says it, because several share a project."""
+    name = setting("PROJECT")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+        raise Rejected(f'"{name}" is not the name of a project. In deploy.yml and rollback.yml, project is the name of '
+                       "its folder in /opt, on the server: lowercase letters, numbers and hyphens.")
+    return name
+
+
 def image_name(repository):
     return f"{setting('REGISTRY', 'ghcr.io')}/{repository.lower()}"
 
