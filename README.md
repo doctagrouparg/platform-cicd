@@ -130,7 +130,7 @@ jobs:
       VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
 ```
 
-To launch it: **Actions → Deploy → Run workflow**, and choose the branch and the environment. GitHub only shows the button once the file is in the default branch.
+To launch it: **Actions → Deploy → Run workflow**, and choose the branch and the environment. GitHub only shows the button once the file is in the default branch, and each run uses the file of the branch that you choose: `staging` and `master` get theirs with the first release.
 
 | Environment | Branch | What it deploys | Tag of its image |
 | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ What it does, in order. If something fails, the next steps do not run:
 3. Runs the same checks as a pull request, on that exact code.
 4. Checks that the images in the Dockerfile are pinned by digest, builds the image and publishes it in `ghcr.io/doctagrouparg/<repository>`. A tag is never written twice.
 5. Connects to the server, after checking its identity, and sends it the service and the digest.
-6. The server downloads the image, runs the migrations, starts the new version and waits for its health check. If it is not healthy, the previous one stays and the run ends in red.
+6. The server downloads the image, runs the migrations, replaces the containers and waits for their health check. If the new version is not healthy, it starts the previous one again and the run ends in red.
 7. Leaves the [record](#the-record), also if it failed.
 
 | Input | Values | Default |
@@ -313,6 +313,7 @@ services:
 - **Image.** The variable is the name of the repository, in capital letters and with `_`, plus `_IMAGE`. Every service that uses it changes at the same time, like an API and its workers.
 - **Migrations.** The service is called `migrate`, or has that profile. It runs before the new version starts, while the previous one is still answering. If it fails, nothing changes.
 - **Health check.** Required in every service, here or in the image. A version has five minutes to be healthy.
+- **Interruption.** There is one container per service, so it does not answer from when the previous one stops until the new one is ready. If the new version does not get healthy, that lasts until its health check gives up, five minutes at most, plus what the previous one takes to start again.
 - **What it needs.** What is in `depends_on`, like a database, is started if it was stopped, and it is never recreated. It has to keep running: something that runs once and ends does not go there.
 - **Restart.** `unless-stopped`, so everything comes back with the server.
 
