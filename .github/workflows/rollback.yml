@@ -1,0 +1,114 @@
+# Goes back to a version that already ran well in an environment. It does not build anything.
+# It does not run on its own: each repository calls it. This repository is public: no keys, addresses,
+# domains or client names in here.
+name: Shared rollback
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "develop, staging or production. It is launched from its branch: develop, staging or master."
+        type: string
+        required: true
+      version:
+        description: "Which one to go back to, of the last three: its version, its commit or its whole tag."
+        type: string
+        required: true
+      reason:
+        description: "Why. It stays in the record."
+        type: string
+        required: true
+    secrets:
+      VPS_HOST:
+        description: "Address of the server."
+      VPS_USER:
+        description: "User that receives the deployments."
+      VPS_SSH_KEY:
+        description: "Private key. On the server it can only deploy this project to this environment."
+      VPS_KNOWN_HOSTS:
+        description: "Identity of the server, as a line of known_hosts."
+
+permissions: {}
+
+jobs:
+  rollback:
+    name: Rollback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    # GitHub creates an environment that does not exist, so what a person wrote is never used as a name.
+    # Without "deployment: false", this job would leave a record of its own.
+    environment:
+      name: ${{ (inputs.environment == 'production' || inputs.environment == 'staging') && inputs.environment || 'develop' }}
+      deployment: false
+    outputs:
+      version: ${{ steps.rollback.outputs.version }}
+      commit: ${{ steps.rollback.outputs.commit }}
+      tree: ${{ steps.rollback.outputs.tree }}
+      execution: ${{ steps.rollback.outputs.execution }}
+      digest: ${{ steps.rollback.outputs.digest }}
+      previous: ${{ steps.rollback.outputs.previous }}
+      previous-digest: ${{ steps.rollback.outputs.previous-digest }}
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Send the order to the server
+        id: rollback
+        # What a person writes comes in as variables, never pasted into the script.
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          DEPLOYERS: ${{ vars.PRODUCTION_DEPLOYERS }}
+          REPO: ${{ github.repository }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ vars.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: python3 platform-cicd/scripts/server.py rollback
+
+  record:
+    name: Record
+    needs: rollback
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # GitHub keeps each record as a deployment.
+      deployments: write
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Leave the record, also if it failed
+        env:
+          ACTION: rollback
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+          NEEDS: ${{ toJSON(needs) }}
+          COMMIT: ${{ github.sha }}
+          ACTOR: ${{ github.triggering_actor }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 platform-cicd/scripts/record.py
