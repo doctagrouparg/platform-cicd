@@ -104,6 +104,8 @@ report.check("all of them use the same version", len(versions) == 1 and re.fullm
 with tempfile.TemporaryDirectory() as temporary:
     # As if they were in the same repository, so actionlint compares what they pass with what each one expects.
     project = pathlib.Path(temporary).resolve() / ".github"
+    # actionlint runs with a user of its own.
+    project.parent.chmod(0o755)
     shutil.copytree(ROOT / ".github", project)
     (project.parent / ".git").mkdir()
     for name, text in examples.items():
