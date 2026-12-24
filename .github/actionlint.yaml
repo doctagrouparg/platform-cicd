@@ -1,0 +1,8 @@
+# actionlint 1.7.12 does not know these two yet. GitHub documents both:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context
+# https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency
+paths:
+  .github/workflows/*.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined in object type'
+      - 'unexpected key "queue" for "concurrency" section'
