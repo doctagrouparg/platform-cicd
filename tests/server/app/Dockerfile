@@ -7,4 +7,6 @@ RUN test "$NEXT_PUBLIC_BEHAVIOR" != does-not-compile \
   && echo "$NEXT_PUBLIC_VERSION" > /version && echo "$NEXT_PUBLIC_BEHAVIOR" > /behavior && mkdir -m 777 /www
 COPY app.sh /
 USER 1000
+ARG APP_VERSION
+ENV APP_VERSION=$APP_VERSION
 ENTRYPOINT ["/app.sh"]

@@ -49,6 +49,9 @@ def main():
 
     image = image_name(setting("REPO"))
     tag = image_tag(environment, version, commit, execution())
+    if "APP_VERSION" in arguments:
+        # So that the program can say which one it is, for example in its logs.
+        variables["APP_VERSION"] = tag
     if subprocess.run(["docker", "buildx", "imagetools", "inspect", f"{image}:{tag}"],
                       capture_output=True).returncode == 0:
         raise Rejected(f"{tag} already exists, and a tag is never written twice. Launch a new deployment.")

@@ -297,7 +297,10 @@ def build_an_image(server, develop, *_):
                  and labels["org.opencontainers.image.version"] == "1.5.0"
                  and labels["io.github.doctagrouparg.platform-cicd.environment"] == "develop"
                  and labels["io.github.doctagrouparg.platform-cicd.tree"] == commit[::-1], labels)
-    report.check("only the NEXT_PUBLIC_ variables go in", "OTHER" not in result.stdout + result.stderr + shown)
+    report.check("the program can say which image it is", f"APP_VERSION={tag.split(':')[-1]}" in
+                 data["image"]["config"]["Env"], data["image"]["config"])
+    report.check("of the environment, only the NEXT_PUBLIC_ variables go in",
+                 "OTHER" not in result.stdout + result.stderr + shown)
 
     result, outputs = develop.build("built", version="1.5.0", RUN_NUMBER="900")
     report.check("never writes a tag twice", rejected(result, "already exists") and not outputs, result.stdout)
