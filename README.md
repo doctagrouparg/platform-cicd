@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v3.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v3.1.0
     with:
       repo-type: deployable
 ```
@@ -118,7 +118,7 @@ concurrency:
 
 jobs:
   deploy:
-    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v3.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v3.1.0
     with:
       # The name of its folder in /opt, on the server.
       project: shop
@@ -164,6 +164,8 @@ What it does, in order. If something fails, the next steps do not run:
 
 In **Settings → Environments**, create `develop`, `staging` and `production`. In **Deployment branches and tags**, limit each one to its branch: `develop`, `staging` and `master`. In a private repository, this needs GitHub Pro.
 
+Do it before the first launch, also with `publish-only`. If one is missing, GitHub does not create it: the run fails and says *Unable to fetch the information for the environment*.
+
 | Name | Type | What it is |
 | --- | --- | --- |
 | `VPS_HOST` | Secret | Address of the server |
@@ -181,6 +183,13 @@ The secrets go in the environment and never in the repository, where any workflo
 - Every image that it downloads, pinned by digest: `FROM node:24-alpine@sha256:…`. Also in `COPY --from`, `RUN --mount` and `# syntax`.
 - An `ARG` for each `NEXT_PUBLIC_…` variable, before the build. If the environment does not have it and there is no default, the image is not built.
 - Dependencies from the lockfile, a `USER` that is not root, and a `.dockerignore` with `.git`, `node_modules` and `.env*`.
+- If the program has to say which version it is, for example in its logs, `ARG APP_VERSION` and `ENV APP_VERSION=$APP_VERSION`. It gets the tag of its image, like `develop-aabb001-152`. It changes in every build, so both go at the end.
+
+### Who can download the image
+
+The first image creates its package, which is as visible as its repository. If the repository is public, anyone can download the image. Make it private as soon as the first launch ends: in the page of the package, **Package settings → Danger Zone → Change visibility**. It is done once, for all the images of that repository.
+
+The documentation of GitHub says that a public package cannot be made private again. It worked on 2026-12-25, with one that had just been created.
 
 ## Go back
 
@@ -219,7 +228,7 @@ concurrency:
 
 jobs:
   rollback:
-    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v3.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v3.1.0
     with:
       project: shop
       environment: ${{ inputs.environment }}
@@ -261,7 +270,7 @@ Once per server, install Docker Engine and its Compose plugin, 2.24 or later. It
 2. On the server, authorize it. `shop` is the name of the folder in `/opt`, and the key is the content of `shop-staging.pub`:
 
    ```sh
-   git clone --depth 1 --branch v3.0.0 https://github.com/doctagrouparg/platform-cicd.git
+   git clone --depth 1 --branch v3.1.0 https://github.com/doctagrouparg/platform-cicd.git
    sudo python3 platform-cicd/server/install.py shop staging --key "ssh-ed25519 AAAA…"
    ```
 
@@ -327,6 +336,10 @@ services:
 - **What it needs.** What is in `depends_on`, like a database, is started if it was stopped, and it is never recreated. It has to keep running: something that runs once and ends does not go there.
 - **Restart.** `unless-stopped`, so everything comes back with the server.
 
+## Coming from 3.0.0
+
+Only the version changes. To know in the logs which version wrote each line, add [`APP_VERSION`](#what-the-dockerfile-needs) to the Dockerfile.
+
 ## Coming from 2.0.0
 
 - In `ci.yml`, only the version changes.
@@ -335,7 +348,7 @@ services:
 
 ## Coming from 1.0.0
 
-In `ci.yml`, change `v1.0.0` for `v3.0.0`. The inputs and the names of the checks are the same, so the rules in GitHub still work. What changes is what each branch accepts:
+In `ci.yml`, change `v1.0.0` for `v3.1.0`. The inputs and the names of the checks are the same, so the rules in GitHub still work. What changes is what each branch accepts:
 
 | Before | Now |
 | --- | --- |
@@ -357,7 +370,7 @@ And in a `deployable` repository:
 2. `Test` lints the workflows, runs the cases in `tests/` and runs the CI on `tests/example`.
 3. If the version changes, also change it in the examples of this file.
 4. Open a pull request from `develop` to `master`.
-5. Tag the version on `master`: `v3.0.1` for a fix, `v3.1.0` for an addition and `v4.0.0` when projects have to change something. A tag is never moved.
+5. Tag the version on `master`: `v3.1.1` for a fix, `v3.2.0` for an addition and `v4.0.0` when projects have to change something. A tag is never moved.
 
 The logic is in `scripts/`, which runs on GitHub, and in `server/`, which runs on each server. Both are plain Python, without dependencies. A change in `server/` only arrives when `install.py` is run again.
 
