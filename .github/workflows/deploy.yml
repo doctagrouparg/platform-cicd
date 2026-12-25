@@ -57,8 +57,9 @@ jobs:
       # What was deployed to Staging and to Development, and the runs that did it.
       deployments: read
       actions: read
-    # GitHub creates an environment that does not exist, so what a person wrote is never used as a name.
-    # Without "deployment: false", each of these jobs would leave a record of its own.
+    # What a person wrote is never used as a name: if it is wrong, plan.py is the one that says it.
+    # Without "deployment: false", each of these jobs would leave a record of its own. With it, GitHub does not
+    # create an environment that is missing: the job fails.
     environment:
       name: ${{ (inputs.environment == 'production' || inputs.environment == 'staging') && inputs.environment || 'develop' }}
       deployment: false

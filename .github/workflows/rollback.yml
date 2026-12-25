@@ -41,8 +41,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    # GitHub creates an environment that does not exist, so what a person wrote is never used as a name.
-    # Without "deployment: false", this job would leave a record of its own.
+    # What a person wrote is never used as a name: if it is wrong, server.py is the one that says it.
+    # Without "deployment: false", this job would leave a record of its own. With it, GitHub does not create an
+    # environment that is missing: the job fails.
     environment:
       name: ${{ (inputs.environment == 'production' || inputs.environment == 'staging') && inputs.environment || 'develop' }}
       deployment: false
