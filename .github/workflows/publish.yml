@@ -1,0 +1,185 @@
+# Publishes a version of a library on npm, from its tag. A person approves it there, with their second factor.
+# It does not run on its own: each repository calls it. This repository is public: no keys, addresses,
+# domains or client names in here.
+name: Shared publish
+
+on:
+  workflow_call:
+    inputs:
+      node-versions:
+        description: "The versions of Node.js to test it in, as a JSON list. For example, [\"24\", \"26\"]."
+        type: string
+        required: true
+      package-files:
+        description: "The files that its package can have, one per line. It takes * and **."
+        type: string
+        required: true
+      working-directory:
+        description: "Folder that contains package.json."
+        type: string
+        default: "."
+      build:
+        description: "Also run pnpm run build."
+        type: boolean
+        default: true
+      dry-run:
+        description: "Do everything but upload it. It also works from a branch, without a tag."
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Check out the project with its full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: code
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag, the version, and what is already on npm
+        id: plan
+        env:
+          REF: ${{ github.ref }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          WORKING_DIRECTORY: ${{ inputs.working-directory }}
+          REPO: ${{ github.repository }}
+          PUBLIC: ${{ !github.event.repository.private }}
+          CODE: code
+        run: python3 platform-cicd/scripts/publish_plan.py
+
+  checks:
+    name: Checks
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      repo-type: library
+      working-directory: ${{ inputs.working-directory }}
+      build: ${{ inputs.build }}
+      node-versions: ${{ inputs.node-versions }}
+      package-files: ${{ inputs.package-files }}
+      ref: ${{ needs.plan.outputs.commit }}
+
+  # It runs the code of the project and of its dependencies, so it cannot publish. It uses no cache either: another
+  # run could have left something in it.
+  package:
+    name: Package
+    needs: [plan, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the code that was checked
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install pnpm, using the version in packageManager
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ${{ inputs.working-directory }}/package.json
+
+      - name: Install Node.js, using the version in engines
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ inputs.working-directory }}/package.json
+          package-manager-cache: false
+
+      - name: Install dependencies without running their scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build
+        if: inputs.build
+        run: pnpm run build
+
+      - name: Run what the project checks before publishing
+        # npm only runs it when it packs the folder, and here it gets the package already made.
+        run: pnpm run --if-present prepublishOnly
+
+      - name: Pack it
+        run: pnpm pack --pack-destination "$RUNNER_TEMP/package"
+
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Check what this package has, and that it loads in an empty project
+        env:
+          PACKAGE_FILES: ${{ inputs.package-files }}
+        run: python3 "$GITHUB_WORKSPACE/platform-cicd/scripts/package.py" "$RUNNER_TEMP/package"
+
+      - name: Keep the package for the next job
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package
+          path: ${{ runner.temp }}/package/*.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+  # The only one that npm trusts. It runs nothing of the project.
+  publish:
+    name: Publish
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # So that GitHub tells npm which workflow this is. It replaces the token.
+      id-token: write
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Install Node.js, with an npm that can leave a version waiting
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          package-manager-cache: false
+
+      - name: Get the package that was checked
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact }}
+          path: ${{ runner.temp }}/package
+
+      - name: Leave it waiting on npm
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+          PUBLIC: ${{ !github.event.repository.private }}
+        run: python3 platform-cicd/scripts/publish.py "$RUNNER_TEMP/package"

@@ -51,13 +51,16 @@ jobs:
       - name: Test what the workflows give to the scripts, and the examples of the README
         run: python3 tests/workflows.py
 
-      - name: Install Node.js, to load the packages
+      - name: Install Node.js, to load the packages and to publish them
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24"
 
       - name: Test the check of a package
         run: python3 tests/package.py
+
+      - name: Test what is published on npm, and how
+        run: python3 tests/publish.py
 
       - name: Test the secret scan
         run: python3 tests/secret_scan.py
@@ -85,3 +88,18 @@ jobs:
       package-files: |
         dist/**/*.js
         dist/**/*.d.ts
+
+  publish:
+    name: Publish
+    permissions:
+      contents: read
+      # Nothing trusts this repository. It is only here because publish.yml asks for it.
+      id-token: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      working-directory: tests/library
+      node-versions: '["24", "26"]'
+      package-files: |
+        dist/**/*.js
+        dist/**/*.d.ts
+      dry-run: true
