@@ -16,7 +16,7 @@ ACTIONLINT = "docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d
 FOLDER = ROOT / ".github" / "workflows"
 # GitHub always gives the first ones, and only the tests change the others.
 NOT_GIVEN = {"GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "GITHUB_API_URL", "GITHUB_SERVER_URL", "REGISTRY", "RETRY_SECONDS",
-             "MINUTE"}
+             "MINUTE", "NPM_CONFIG_REGISTRY"}
 # The same script serves two workflows, and each one uses a part.
 OTHER_PART = {
     ("deploy.yml", "dokploy"): {"REASON"},
@@ -70,7 +70,7 @@ def steps(text):
 def permissions(text):
     """The most that any job of a workflow asks for. The one that calls it has to give the same."""
     found = {}
-    for name, level in re.findall(r"^ +(contents|packages|deployments|actions): (read|write)$", text, re.MULTILINE):
+    for name, level in re.findall(r"^ +(contents|packages|deployments|actions|id-token): (read|write)$", text, re.MULTILINE):
         found[name] = max(level, found.get(name, ""))
     return found
 
@@ -99,7 +99,8 @@ for file in sorted(FOLDER.glob("*.yml")):
 
 readme = (ROOT / "README.md").read_text(encoding="utf-8")
 examples = dict(re.findall(r"`\.github/workflows/(\w+\.yml)`:\n\n```yaml\n(.*?)```", readme, re.DOTALL))
-report.check("the README has the three files", sorted(examples) == ["ci.yml", "deploy.yml", "rollback.yml"], examples)
+report.check("the README has the four files", sorted(examples) == ["ci.yml", "deploy.yml", "publish.yml", "rollback.yml"],
+             examples)
 versions = set(re.findall(r"platform-cicd/\.github/workflows/\w+\.yml@(\S+)", readme))
 report.check("all of them use the same version", len(versions) == 1 and re.fullmatch(r"v\d+\.\d+\.\d+", *versions),
              versions)
@@ -125,7 +126,7 @@ with tempfile.TemporaryDirectory() as temporary:
                            "--workdir=/repo", ACTIONLINT, "-no-color"], capture_output=True, text=True)
     report.check("and they are valid", lint.returncode == 0, lint.stdout, lint.stderr)
     turns = [re.search(r"^concurrency:\n(?: .*\n)+", text, re.MULTILINE)[0]
-             for name, text in examples.items() if name != "ci.yml"]
+             for name, text in examples.items() if name in ("deploy.yml", "rollback.yml")]
     report.check("a deployment and a rollback wait for each other", turns[0] == turns[1] and "queue: max" in turns[0]
                  and "inputs.environment" in turns[0], *turns)
 

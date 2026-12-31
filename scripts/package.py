@@ -110,15 +110,20 @@ def check_load(package, names):
             raise Rejected("\n".join(problems))
 
 
-def main():
-    packages = list(pathlib.Path(sys.argv[1]).glob("*.tgz"))
+def read(folder):
+    """The only package of a folder: its path, its package.json, and how many bytes each file has."""
+    packages = list(pathlib.Path(folder).resolve().glob("*.tgz"))
     if len(packages) != 1:
         raise Rejected(f"There should be one package, and there are {len(packages)}.")
     with tarfile.open(packages[0]) as content:
         # Everything is inside of a folder, "package".
         inside = {member.name.split("/", 1)[1]: member for member in content if not member.isdir()}
         manifest = json.load(content.extractfile(inside["package.json"]))
-    files = sorted(inside)
+    return packages[0], manifest, {name: inside[name].size for name in sorted(inside)}
+
+
+def main():
+    package, manifest, files = read(sys.argv[1])
     print(f"{manifest['name']} has {len(files)} files:", *files, sep="\n  ")
 
     allowed = [posixpath.normpath(line.strip()) for line in setting("PACKAGE_FILES").splitlines() if line.strip()]
@@ -126,7 +131,8 @@ def main():
     names = modules(manifest, files)
     if not names and not manifest.get("bin"):
         raise Rejected("The package has nothing to load: its package.json has no module in \"exports\" or in \"main\".")
-    check_load(packages[0].resolve(), names)
+    check_load(package, names)
 
 
-run(main)
+if __name__ == "__main__":
+    run(main)

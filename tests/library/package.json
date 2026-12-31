@@ -1,5 +1,5 @@
 {
-  "name": "example-library",
+  "name": "@doctagrouparg/example-library",
   "version": "0.0.0",
   "private": true,
   "type": "module",
