@@ -10,7 +10,7 @@ GitHub Actions workflows shared by every project. They are fixed here once, and 
 | [`deploy.yml`](#deploy) | Checks, builds, publishes and deploys an environment | A person |
 | [`rollback.yml`](#go-back) | Goes back to a version that already ran there | A person |
 
-A `deployable` repository has the three files. A `library` or a `prototype` only has `ci.yml`. Coming from [2.0.0](#coming-from-200) or from [1.0.0](#coming-from-100)? See what changes.
+A `deployable` repository has the three files. A `library` or a `prototype` only has `ci.yml`. Coming from [3.1.0](#coming-from-310) or from [an older one](#coming-from-an-older-one)? See what changes.
 
 ## Check each pull request
 
@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v3.1.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v4.0.0
     with:
       repo-type: deployable
 ```
@@ -118,18 +118,14 @@ concurrency:
 
 jobs:
   deploy:
-    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v3.1.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v4.0.0
     with:
-      # The name of its folder in /opt, on the server.
-      project: shop
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
     # One by one, although they are in the environment: a secret that is not here arrives empty.
     secrets:
-      VPS_HOST: ${{ secrets.VPS_HOST }}
-      VPS_USER: ${{ secrets.VPS_USER }}
-      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+      DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
 ```
 
 To launch it: **Actions → Deploy → Run workflow**, and choose the branch and the environment. GitHub only shows the button once the file is in the default branch, and each run uses the file of the branch that you choose: `staging` and `master` get theirs with the first release.
@@ -146,13 +142,12 @@ What it does, in order. If something fails, the next steps do not run:
 2. In `production`, checks that the content of the tag is one that was deployed well in `staging`. For a hotfix, checks that its correction was deployed well in `develop`, over a version that was validated. It compares the content (the Git tree) and not the commit, which changes with each merge.
 3. Runs the same checks as a pull request, on that exact code.
 4. Checks that the images in the Dockerfile are pinned by digest, builds the image and publishes it in `ghcr.io/doctagrouparg/<repository>`. A tag is never written twice.
-5. Connects to the server, after checking its identity, and tells it which image to run.
-6. The server downloads the image, runs the migrations, replaces the containers and waits for their health check. If the new version is not healthy, it starts the previous one again and the run ends in red.
+5. Tells [Dokploy](https://docs.dokploy.com), through its API, to run the migrations with the new image. The version that is running does not stop. If they fail, nothing else is done.
+6. Tells it to replace the containers of this repository, and waits until they are healthy. If they are not, it asks for the previous version again and the run ends in red. Dokploy does not do that on its own.
 7. Leaves the [record](#the-record), also if it failed.
 
 | Input | Values | Default |
 | --- | --- | --- |
-| `project` | The name of its folder in `/opt`, on the server. All the repositories of a project use the same one | Required |
 | `environment` | `develop`, `staging` or `production` | Required |
 | `version` | Only in `production`, and required there: `vX.Y.Z` | — |
 | `working-directory` | Folder that contains `package.json`. It is also the build context | `.` |
@@ -168,11 +163,10 @@ Do it before the first launch, also with `publish-only`. If one is missing, GitH
 
 | Name | Type | What it is |
 | --- | --- | --- |
-| `VPS_HOST` | Secret | Address of the server |
-| `VPS_USER` | Secret | `gh-deploy` |
-| `VPS_SSH_KEY` | Secret | The private key of this environment |
-| `VPS_KNOWN_HOSTS` | Secret | The identity of the server, to know that it is the right one. `install.py` prints it |
-| `VPS_PORT` | Variable | Only if SSH is not on port 22 |
+| `DOKPLOY_URL` | Secret | The address of Dokploy, like `https://dokploy.example.com` |
+| `DOKPLOY_API_KEY` | Secret | The key of its API for this environment |
+| `DOKPLOY_ENVIRONMENT_ID` | Variable | The environment in Dokploy. It is in the address of its page: `…/environment/<this>` |
+| `DOKPLOY_COMPOSE_ID` | Variable | The service in Dokploy. It is in the address of its page: `…/compose/<this>` |
 | `NEXT_PUBLIC_…` | Variable | The ones of a frontend. They stay in the image, so they are never a secret |
 | `PRODUCTION_DEPLOYERS` | Variable | Only in `production`: the GitHub users who can deploy, separated by commas. If it is empty, only the owner of the account |
 
@@ -228,20 +222,19 @@ concurrency:
 
 jobs:
   rollback:
-    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v3.1.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v4.0.0
     with:
-      project: shop
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
       reason: ${{ inputs.reason }}
     secrets:
-      VPS_HOST: ${{ secrets.VPS_HOST }}
-      VPS_USER: ${{ secrets.VPS_USER }}
-      VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-      VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+      DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+      DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
 ```
 
 It only accepts one of the last three versions that ran well in that environment. With any other, it changes nothing and says which ones there are. To see them without going back, ask for one that does not exist, like `list`.
+
+If GitHub does not work, a person does the same in Dokploy. In the variables of the environment there is a comment for each of those versions: copy its image into the variable, save, and press *Deploy* in the service.
 
 It does not build anything and does not run the migrations: the database never goes back. Each migration has to work with the previous version of the code too.
 
@@ -259,59 +252,68 @@ It has the environment, version, commit, content, image, tag, digest, run, resul
 
 ## Prepare a server
 
-Once per server, install Docker Engine and its Compose plugin, 2.24 or later. Its SSH has to accept only keys, and from any address, because the ones of GitHub change. If it has a list of users, like `AllowUsers`, add `gh-deploy`. Then, for each project and environment:
+Each server has a [Dokploy](https://docs.dokploy.com/docs/core/installation) of its own, for all its projects. Nobody enters by SSH to deploy, so port 22 can be closed to the Internet. It was tested with the version 0.32.1.
 
-1. On your computer, create its key. Each environment has its own:
+Once per server:
 
-   ```sh
-   ssh-keygen -t ed25519 -N "" -C "" -f shop-staging
-   ```
+1. Install Dokploy, in a fixed version. Its panel has a domain with HTTPS, a second factor for everyone, and only opens from the addresses of the team: whoever gets in administers the server.
+2. The addresses of GitHub change, so leave open to any of them these four paths, and nothing else: `/api/environment.one`, `/api/environment.update`, `/api/compose.deploy` and `/api/deployment.allByCompose`.
+3. In **Registry**, add `ghcr.io` with a token of that server, that expires and can only read the images (`read:packages`).
 
-2. On the server, authorize it. `shop` is the name of the folder in `/opt`, and the key is the content of `shop-staging.pub`:
+Then, for each environment of a project:
 
-   ```sh
-   git clone --depth 1 --branch v3.1.0 https://github.com/doctagrouparg/platform-cicd.git
-   sudo python3 platform-cicd/server/install.py shop staging --key "ssh-ed25519 AAAA…"
-   ```
-
-3. Leave the compose file and its `.env` in `/opt/shop/staging/`.
-4. Once per server, give it a token of its own that expires and can only read the images (`read:packages`):
+1. In the project, create an environment that is called like the one of GitHub: `develop`, `staging` or `production`.
+2. In the variables of the **environment**, write the ones below. `SHOP_API` is the name of the repository, in capital letters and with `_`. Only a repository with migrations has the second one. GitHub is the one that changes them from here on:
 
    ```sh
-   sudo -u gh-deploy -H docker login ghcr.io --username <user>
+   SHOP_API_IMAGE=
+   SHOP_API_MIGRATE_IMAGE=
+   SHOP_WEB_IMAGE=
+   COMPOSE_PROFILES=none
    ```
 
-5. Save the secrets in the GitHub environment, and delete the key from your computer.
+3. Create a **Docker Compose** service that reads its file from Git, without *Autodeploy*. In its variables go the secrets, and also each one of the previous ones, like this:
 
-To change a key, or to update the program, do step 2 again: the previous key stops working, and the other environments do not notice.
+   ```sh
+   SHOP_API_IMAGE=${{environment.SHOP_API_IMAGE}}
+   ```
 
-**What a key can do.** It is an ordinary SSH key: whoever has it opens a session as `gh-deploy`. That user operates Docker, which is the same as being the administrator of the server, so **the key of one environment reaches everything on its server**, also the other environments, the other projects and their data. Because of that:
+4. In **Advanced → Command**, write this one, with the path of the file. Dokploy adds `docker` at the beginning. Without migrations, it starts at the second `compose`:
+
+   ```sh
+   compose -f compose/compose.yaml --profile migrate run --rm migrate && docker compose -f compose/compose.yaml up -d --wait --wait-timeout 300 --remove-orphans
+   ```
+
+5. Create an API key of type *Custom*, that only reaches that project, that environment and that service. With an expiration date, without other permissions and **without a limit of requests**: the one that it has by default is not enough for one deployment.
+6. Save the two secrets and the two variables in the [GitHub environment](#configure-each-environment).
+
+To change a key, create another one, save it in GitHub and delete the previous one in Dokploy.
+
+**What a key can do.** It changes the variables of its environment and deploys it. It does not administer the server, and it does not reach the other environments nor the other projects. But whoever has it can run any image there, and from it read the secrets of that environment. So:
 
 - Production goes on a server of its own.
 - The key is only in its GitHub environment, limited to its branch. Whoever can merge into that branch can get to it, so review what goes in.
-- If a key may have leaked, change it, and check the server as well: whoever used it may have left another way in.
+- If a key may have leaked, delete it in Dokploy, and change the secrets of that environment.
 
-GitHub only uses it to run [`receiver.py`](server/receiver.py), which does three things: deploy an image, go back to a version that is already there, and say which ones there are.
+**What it leaves in Dokploy.** In the variables of the environment, above each image, a comment for each of the last three versions that ran well. While it deploys, there is also one that says so, and until when: do not save those variables meanwhile. What the migrations and the services said is in the deployments of the service. GitHub only gets the reason.
 
-**What it leaves on the server**, in `/opt/<project>/<environment>/`:
+**One at a time.** If two repositories deploy to the same environment, the second one waits for the first, up to 30 minutes. Dokploy also does one at a time, of all the projects of its server.
 
-| File | What it has |
-| --- | --- |
-| `deployment.env` | The image of each service. After a restart, the server comes back with the same ones |
-| `deployments.json` | The last three versions of each service that ran well |
-| `logs/` | What Docker, the migrations and the services said when something failed. GitHub only gets the reason |
-
-One deployment at a time in each environment, even if they come from different repositories. If the connection is lost, the server finishes or goes back on its own. Do not run `docker system prune --all` on it: it deletes the versions to go back to, and they have to be downloaded again.
+**If it is interrupted.** If a person cancels the run, it leaves the order to go back. If GitHub loses its machine in the middle, nobody goes back: launch it again, and it knows which version worked.
 
 ### What the compose file needs
 
 ```yaml
+# If one is missing in the service, it fails here. Otherwise the image would not change, and nobody would notice.
+x-needs: "${COMPOSE_PROFILES?} ${SHOP_API_IMAGE?} ${SHOP_API_MIGRATE_IMAGE?}"
+
 services:
   api:
-    # shop-api is SHOP_API_IMAGE. Without a version yet, nothing starts.
     image: ${SHOP_API_IMAGE:-not-deployed}
+    profiles: [SHOP_API]
     restart: unless-stopped
-    env_file: .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?}
     depends_on: [database]
     healthcheck:
       test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:3000/ready"]
@@ -319,36 +321,46 @@ services:
       retries: 12
 
   migrate:
-    image: ${SHOP_API_IMAGE:-not-deployed}
-    command: node dist/migrate.js
-    env_file: .env
+    # Without anything to migrate, it uses an image that is already there, and it does nothing.
+    image: ${SHOP_API_MIGRATE_IMAGE:-postgres:18-alpine@sha256:…}
+    entrypoint: [sh, -c, "${SHOP_API_MIGRATE_IMAGE:+exec timeout 600 node dist/migrate.js}"]
     profiles: [migrate]
+    environment:
+      DATABASE_URL: ${DATABASE_OWNER_URL:?}
+    depends_on:
+      database:
+        condition: service_healthy
 
   database:
     image: postgres:18-alpine@sha256:…
     # And its volume, its health check…
 ```
 
-- **Image.** The variable is the name of the repository, in capital letters and with `_`, plus `_IMAGE`. Every service that uses it changes at the same time, like an API and its workers.
-- **Migrations.** The service is called `migrate`, or has that profile. It runs before the new version starts, while the previous one is still answering. If it fails, nothing changes.
-- **Health check.** Required in every service, here or in the image. A version has five minutes to be healthy.
+- **Image.** Every service that uses the same one changes at the same time, like an API and its workers.
+- **Profile.** Each service of a repository has the profile with its name, `SHOP_API`. So a deployment only replaces the ones of its repository, and a version of another one that does not work does not stop it. What nobody deploys, like a database, has no profile.
+- **Between repositories**, a service cannot be in the `depends_on` of another: when one is deployed, the other one is not in the file.
+- **Migrations.** The service is called `migrate`. It runs before the new version, while the previous one is still answering, and never when going back. With its own `timeout`: if it does not end, no project of that server can deploy.
+- **Health check.** In every service, here or in the image. Without one, being started is enough to be healthy. A version has five minutes.
 - **Interruption.** There is one container per service, so it does not answer from when the previous one stops until the new one is ready. If the new version does not get healthy, that lasts until its health check gives up, five minutes at most, plus what the previous one takes to start again.
-- **What it needs.** What is in `depends_on`, like a database, is started if it was stopped, and it is never recreated. It has to keep running: something that runs once and ends does not go there.
+- **Its changes.** Dokploy reads this file in each deployment. If the part of the database changed, its container is replaced then.
 - **Restart.** `unless-stopped`, so everything comes back with the server.
 
-## Coming from 3.0.0
+## Coming from 3.1.0
 
-Only the version changes. To know in the logs which version wrote each line, add [`APP_VERSION`](#what-the-dockerfile-needs) to the Dockerfile.
+The deployments no longer enter by SSH: each server needs Dokploy. `ci.yml` only changes its version.
 
-## Coming from 2.0.0
+1. [Prepare the server](#prepare-a-server) and [the compose file](#what-the-compose-file-needs).
+2. In each GitHub environment, add the two secrets and the two variables of Dokploy.
+3. In `deploy.yml` and `rollback.yml`, change the version, delete `project`, and pass `DOKPLOY_URL` and `DOKPLOY_API_KEY` instead of the four `VPS_…`.
+4. When every repository of the server deploys like this, delete the `VPS_…` secrets, close SSH to the Internet, and delete the user `gh-deploy` and its keys.
 
-- In `ci.yml`, only the version changes.
-- In `deploy.yml` and `rollback.yml`, also add `project`. GitHub now says in each order which project and environment it is for, because the key no longer does.
-- On each server, do step 2 of [how to prepare it](#prepare-a-server) again: the key becomes an ordinary one.
+The list of versions to go back to starts empty. The first deployment to each environment has no previous one.
 
-## Coming from 1.0.0
+## Coming from an older one
 
-In `ci.yml`, change `v1.0.0` for `v3.1.0`. The inputs and the names of the checks are the same, so the rules in GitHub still work. What changes is what each branch accepts:
+From 2.0.0 or 3.0.0, the same as from 3.1.0. To know in the logs which version wrote each line, add also [`APP_VERSION`](#what-the-dockerfile-needs) to the Dockerfile.
+
+From 1.0.0, change also the version in `ci.yml`. The inputs and the names of the checks are the same, so the rules in GitHub still work. What changes is what each branch accepts:
 
 | Before | Now |
 | --- | --- |
@@ -370,8 +382,8 @@ And in a `deployable` repository:
 2. `Test` lints the workflows, runs the cases in `tests/` and runs the CI on `tests/example`.
 3. If the version changes, also change it in the examples of this file.
 4. Open a pull request from `develop` to `master`.
-5. Tag the version on `master`: `v3.1.1` for a fix, `v3.2.0` for an addition and `v4.0.0` when projects have to change something. A tag is never moved.
+5. Tag the version on `master`: `v4.0.1` for a fix, `v4.1.0` for an addition and `v5.0.0` when projects have to change something. A tag is never moved.
 
-The logic is in `scripts/`, which runs on GitHub, and in `server/`, which runs on each server. Both are plain Python, without dependencies. A change in `server/` only arrives when `install.py` is run again.
+The logic is in `scripts/`, which runs on GitHub. It is plain Python, without dependencies. Nothing of this repository is installed on a server.
 
-To run the cases locally, with Docker: `for test in pr_rules plan base_images workflows secret_scan deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a whole server in containers.
+To run the cases locally, with Docker: `for test in pr_rules plan base_images workflows secret_scan dokploy_api deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a server with Dokploy in containers. When a new version of Dokploy comes out, change it there and run it before updating any server.

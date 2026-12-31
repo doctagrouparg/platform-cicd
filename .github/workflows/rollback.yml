@@ -6,10 +6,6 @@ name: Shared rollback
 on:
   workflow_call:
     inputs:
-      project:
-        description: "The name of the project: the one of its folder in /opt, on the server."
-        type: string
-        required: true
       environment:
         description: "develop, staging or production. It is launched from its branch: develop, staging or master."
         type: string
@@ -23,14 +19,10 @@ on:
         type: string
         required: true
     secrets:
-      VPS_HOST:
-        description: "Address of the server."
-      VPS_USER:
-        description: "User that receives the deployments."
-      VPS_SSH_KEY:
-        description: "Private key of that user. Each environment has its own."
-      VPS_KNOWN_HOSTS:
-        description: "Identity of the server, as a line of known_hosts."
+      DOKPLOY_URL:
+        description: "Address of Dokploy, like https://dokploy.example.com."
+      DOKPLOY_API_KEY:
+        description: "Key of its API. Each environment has its own, and it only reaches that one."
 
 permissions: {}
 
@@ -38,10 +30,11 @@ jobs:
   rollback:
     name: Rollback
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The most that dokploy.py waits: its turn, that version, and going back to the one that was there.
+    timeout-minutes: 125
     permissions:
       contents: read
-    # What a person wrote is never used as a name: if it is wrong, server.py is the one that says it.
+    # What a person wrote is never used as a name: if it is wrong, dokploy.py is the one that says it.
     # Without "deployment: false", this job would leave a record of its own. With it, GitHub does not create an
     # environment that is missing: the job fails.
     environment:
@@ -64,11 +57,10 @@ jobs:
           path: platform-cicd
           persist-credentials: false
 
-      - name: Send the order to the server
+      - name: Go back to it with Dokploy
         id: rollback
         # What a person writes comes in as variables, never pasted into the script.
         env:
-          PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
           VERSION: ${{ inputs.version }}
           REASON: ${{ inputs.reason }}
@@ -78,12 +70,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           DEPLOYERS: ${{ vars.PRODUCTION_DEPLOYERS }}
           REPO: ${{ github.repository }}
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_PORT: ${{ vars.VPS_PORT }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-        run: python3 platform-cicd/scripts/server.py rollback
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          DOKPLOY_ENVIRONMENT_ID: ${{ vars.DOKPLOY_ENVIRONMENT_ID }}
+          DOKPLOY_COMPOSE_ID: ${{ vars.DOKPLOY_COMPOSE_ID }}
+        # With exec, a cancellation reaches the script, and it goes back to the previous version.
+        run: exec python3 platform-cicd/scripts/dokploy.py rollback
 
   record:
     name: Record

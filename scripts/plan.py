@@ -1,11 +1,12 @@
 """Decides whether a deployment can go on, and which commit it builds. Nothing is built before this."""
 import re
 
-from common import Rejected, Repository, check_launch, output, project_name, run, setting
+from common import Rejected, Repository, check_launch, output, run, setting
 from github import GitHub
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-SECRETS = ("VPS_HOST", "VPS_USER", "VPS_SSH_KEY", "VPS_KNOWN_HOSTS")
+SECRETS = ("DOKPLOY_URL", "DOKPLOY_API_KEY")
+VARIABLES = ("DOKPLOY_ENVIRONMENT_ID", "DOKPLOY_COMPOSE_ID")
 
 
 def check_version(environment, version):
@@ -17,13 +18,12 @@ def check_version(environment, version):
 
 
 def check_server(environment):
-    """Better to know it now than after building. Of each secret, only whether it has a value gets here."""
-    project_name()
-    missing = [name for name in SECRETS if setting(name) != "true"]
+    """Better to know it now than after building. Of each one, only whether it has a value gets here."""
+    missing = [name for name in SECRETS + VARIABLES if setting(name) != "true"]
     if missing:
         raise Rejected(f"The {environment} environment does not have {', '.join(missing)}. Add them in Settings, "
-                       "Environments, and check that deploy.yml passes each one by its name. "
-                       "A project that has no server yet uses publish-only: true.")
+                       f"Environments: {' and '.join(SECRETS)} are secrets, and deploy.yml passes each one by its "
+                       "name. The other two are variables. A project that has no server yet uses publish-only: true.")
 
 
 def check_production(repository, github, version):

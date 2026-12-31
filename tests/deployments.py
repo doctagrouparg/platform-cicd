@@ -1,33 +1,49 @@
-"""Builds, deploys and goes back for real: an Ubuntu server, its SSH, a registry and Compose, all in containers.
+"""Builds, deploys and goes back for real: a server with Dokploy, a registry and Compose, all in containers.
 
-Runs scripts/build.py, scripts/server.py, server/install.py and server/receiver.py exactly as they are. It needs
-Docker. Its containers start with "pcicd-test", and they are deleted at the end with their images, unless it is run
-with --keep.
+Runs scripts/build.py and scripts/dokploy.py exactly as they are, against the same Dokploy that a server has. It
+needs Docker. Its containers start with "pcicd-test", and they are deleted at the end with their images, unless it is
+run with --keep.
 """
 import base64
 import contextlib
 import hashlib
+import http.cookiejar
 import itertools
 import json
 import os
 import pathlib
 import re
+import secrets
 import shlex
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from helpers import OWNER, ROOT, Report, rejected, script
 
 NAME, REGISTRY_NAME = "pcicd-test-server", "pcicd-test-registry"
+# docker:29-dind
+SERVER_IMAGE = "docker@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c"
 # registry:3.1.5
 REGISTRY_IMAGE = "registry@sha256:4462e9291b968e7103f505f94c7613450e6939a5e74809470b3984353f116e8e"
-PROGRAM = "/usr/bin/python3 -I /usr/local/lib/platform-cicd/receiver.py"
+# dokploy/dokploy:v0.32.1
+DOKPLOY_IMAGE = "dokploy/dokploy@sha256:3e16e49fa2abc8419c4cf1892df2ee730c642b2e02cff6a85cc42b60fbfd5a44"
+# postgres:16-alpine, the base of Dokploy.
+POSTGRES_IMAGE = "postgres@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93"
 BRANCH = {"develop": "develop", "staging": "staging", "production": "master"}
-# It is in the .env of every service, and they all print it. It cannot get to GitHub.
+# What a person writes once in the service. README, "Prepare a server".
+COMMAND = ("compose -f compose/compose.yaml --profile migrate run --rm migrate && docker compose -f compose/compose.yaml "
+           "up -d --wait --wait-timeout 60 --remove-orphans")
+SHARED = ("SHOP_API_IMAGE", "SHOP_API_MIGRATE_IMAGE", "SHOP_WEB_IMAGE", "COMPOSE_PROFILES")
+EMPTY = "# A person wrote this.\nSHOP_API_IMAGE=\nSHOP_API_MIGRATE_IMAGE=\nSHOP_WEB_IMAGE=\nCOMPOSE_PROFILES=none\nOTHER=1"
+# It is in the variables of every service, and they all print it. It cannot get to GitHub.
 PASSWORD = "do-not-show-me"
 report = Report()
 execution = itertools.count(1)
@@ -42,7 +58,7 @@ def run(*command, check=True, **options):
 
 def free_port():
     with socket.socket() as probe:
-        probe.bind(("localhost", 0))
+        probe.bind(("127.0.0.1", 0))
         return probe.getsockname()[1]
 
 
@@ -52,30 +68,29 @@ def wait(condition, seconds=60):
         found = condition()
         if found:
             return found
-        time.sleep(0.5)
+        time.sleep(0.3)
     return None
 
 
 class Server:
-    """The server of two projects, seen by whoever prepares it."""
+    """A server with Dokploy, seen by whoever prepares it."""
 
     def __init__(self, folder):
-        self.folder, self.port, self.registry = folder, free_port(), f"localhost:{free_port()}"
+        self.folder, self.registry = folder, f"localhost:{free_port()}"
+        self.url = f"http://127.0.0.1:{free_port()}"
         self.clean()
-        run("docker", "build", "--quiet", "--tag", NAME, ROOT / "tests" / "server")
         port = self.registry.split(":")[1]
         # The registry uses the network of the server, so both reach it by the same address as this computer.
-        run("docker", "run", "--detach", "--name", NAME, "--privileged", "--cgroupns=private", "--tmpfs=/run",
-            "--tmpfs=/run/lock", "--tmpfs=/tmp", f"--publish=127.0.0.1:{self.port}:22",
-            f"--publish=127.0.0.1:{port}:{port}", NAME)
-        users = run("docker", "run", "--rm", NAME, "htpasswd", "-Bbn", "server", "right").stdout
-        (folder / "users").write_text(users)
+        run("docker", "run", "--detach", "--name", NAME, "--privileged", "--env=DOCKER_TLS_CERTDIR=",
+            f"--publish=127.0.0.1:{self.url.split(':')[-1]}:3000", f"--publish=127.0.0.1:{port}:{port}", SERVER_IMAGE)
+        (folder / "users").write_text("server:$2y$05$" + self.bcrypt())
         run("docker", "create", "--name", REGISTRY_NAME, f"--network=container:{NAME}",
             f"--env=REGISTRY_HTTP_ADDR=:{port}", "--env=REGISTRY_AUTH=htpasswd", "--env=REGISTRY_AUTH_HTPASSWD_REALM=x",
             "--env=REGISTRY_AUTH_HTPASSWD_PATH=/users", REGISTRY_IMAGE)
         run("docker", "cp", folder / "users", f"{REGISTRY_NAME}:/users")
         self.start_registry()
-        self.wait_until_on()
+        if not wait(lambda: self.shell("docker info", check=False).returncode == 0):
+            raise RuntimeError("Docker did not start in the test server.")
 
         # The credentials to publish go in a folder of the test, and not in the ones of whoever runs it.
         (folder / "docker").mkdir()
@@ -85,13 +100,104 @@ class Server:
         host = run("docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}").stdout.strip()
         self.docker = {"DOCKER_CONFIG": str(folder / "docker"), "DOCKER_HOST": os.environ.get("DOCKER_HOST", host),
                        "HOME": str(folder)}
+        self.install()
+
+    @staticmethod
+    def bcrypt():
+        """The rest of the bcrypt hash of "right". It opens nothing but this registry."""
+        return "68wmJRMlrsRE4ZvQAIpnbeDPzf.XQ3XuFPbnUkpUm/q5J80qBPI.C"
+
+    def install(self):
+        """What the installer of Dokploy does, without Traefik: nobody visits these services."""
+        self.shell("docker swarm init --advertise-addr 127.0.0.1 && mkdir -p /etc/dokploy /secrets"
+                   " && docker network create --driver overlay --attachable dokploy-network"
+                   f" && printf %s {secrets.token_hex(16)} > /secrets/postgres && printf %s {secrets.token_hex(32)} > /secrets/auth")
+        # They are big. This computer keeps them, so only the first time they are downloaded.
+        copies = [threading.Thread(target=self.copy, args=copy) for copy in (
+            (DOKPLOY_IMAGE, "pcicd-test-dokploy"), (POSTGRES_IMAGE, "pcicd-test-postgres"))]
+        for copy in copies:
+            copy.start()
+        for copy in copies:
+            copy.join()
+        self.shell("docker run --detach --name dokploy-postgres --restart always --network dokploy-network"
+                   " --env POSTGRES_USER=dokploy --env POSTGRES_DB=dokploy --env POSTGRES_PASSWORD_FILE=/secrets/postgres"
+                   " --volume /secrets:/secrets --volume dokploy-postgres:/var/lib/postgresql/data pcicd-test-postgres")
+        self.shell("docker run --detach --name dokploy --restart always --network dokploy-network --publish 3000:3000"
+                   " --volume /var/run/docker.sock:/var/run/docker.sock --volume /etc/dokploy:/etc/dokploy"
+                   " --volume dokploy:/root/.docker --volume /secrets:/secrets"
+                   " --env POSTGRES_PASSWORD_FILE=/secrets/postgres --env BETTER_AUTH_SECRET_FILE=/secrets/auth"
+                   " pcicd-test-dokploy")
+        self.wait_until_on()
+        # The compose file comes from Git, as in a real one. Git reads this address from a folder.
+        compose = (ROOT / "tests" / "dokploy" / "compose.yaml").read_text()
+        self.shell("docker exec -i dokploy sh -c " + shlex.quote(
+            "git config --system url.file:///etc/dokploy/test/.insteadOf http://git.test/"
+            " && git config --system --add safe.directory '*' && git config --system user.name test"
+            " && git config --system user.email test@example.com && mkdir -p /etc/dokploy/test/infra/compose"
+            " && cd /etc/dokploy/test/infra && git init --quiet --initial-branch=master"
+            " && cat > compose/compose.yaml && git add . && git commit --quiet -m 'a commit of the infrastructure'"),
+            input=compose)
+
+        self.jar = http.cookiejar.CookieJar()
+        person = {"email": "test@example.com", "password": f"Aa1!{secrets.token_hex(12)}"}
+        self.ask("auth/sign-up/email", {**person, "name": "Test", "lastName": "Test"})
+        self.organization = self.ask("organization.all")[0]["id"]
+        self.ask("registry.create", {"registryName": "test", "username": "server", "password": "right",
+                                     "registryUrl": self.registry, "registryType": "cloud", "imagePrefix": None})
+        self.project = self.ask("project.create", {"name": "shop", "description": ""})["project"]["projectId"]
+
+    @staticmethod
+    def copy(image, name):
+        if run("docker", "image", "inspect", image, check=False).returncode:
+            run("docker", "pull", "--quiet", image)
+        run("docker", "tag", image, name)
+        subprocess.run(f"docker save {name} | docker exec -i {NAME} docker load --quiet", shell=True, check=True,
+                       capture_output=True)
+
+    def prepare(self, name):
+        """An environment: its service, its variables and its key. It is what the README says."""
+        environment = self.ask("environment.create", {"name": name, "projectId": self.project, "description": ""}
+                               )["environmentId"]
+        service = self.ask("compose.create", {"name": "shop", "environmentId": environment, "appName": f"shop-{name}",
+                                              "composeType": "docker-compose"})
+        compose = service["composeId"]
+        self.ask("compose.update", {"composeId": compose, "sourceType": "git", "customGitBranch": "master",
+                                    "customGitUrl": "http://git.test/infra", "composePath": "compose/compose.yaml",
+                                    "command": COMMAND, "autoDeploy": False})
+        self.ask("environment.update", {"environmentId": environment, "env": EMPTY})
+        self.ask("compose.saveEnvironment", {"composeId": compose, "createEnvFile": True, "env": "\n".join(
+            [f"PASSWORD={PASSWORD}", *(f"{shared}=${{{{environment.{shared}}}}}" for shared in SHARED)])})
+        return {"environment": environment, "compose": compose, "app": service["appName"],
+                **self.new_key(environment, compose)}
+
+    def new_key(self, environment, compose):
+        made = self.ask("user.createApiKey", {
+            "name": "github", "expiresIn": 7776000, "rateLimitEnabled": False,
+            "metadata": {"organizationId": self.organization}, "access": {"type": "custom", "capabilities": {}, "resources": {
+                "accessedProjects": [self.project], "accessedEnvironments": [environment],
+                "accessedServices": [compose]}}})
+        return {"key": made["key"], "key_id": made["id"]}
+
+    def ask(self, name, body=None, key=None, **query):
+        """A call to the API: with the session of whoever prepares the server, or with a key."""
+        request = urllib.request.Request(
+            f"{self.url}/api/{name}" + (f"?{urllib.parse.urlencode(query)}" if query else ""),
+            data=None if body is None else json.dumps(body).encode(), headers={
+                "Content-Type": "application/json", "Origin": self.url, **({"x-api-key": key} if key else {})})
+        handlers = [] if key else [urllib.request.HTTPCookieProcessor(self.jar)]
+        try:
+            with urllib.request.build_opener(*handlers).open(request, timeout=30) as answer:
+                return json.loads(answer.read() or b"null")
+        except urllib.error.HTTPError as error:
+            raise RuntimeError(f"{name}: {error.code} {error.read().decode()}") from None
 
     def clean(self):
         run("docker", "rm", "--force", "--volumes", REGISTRY_NAME, NAME, check=False)
         # Docker also keeps here a copy of each image that was built.
         built = run("docker", "images", f"--filter=reference={self.registry}/{OWNER}/*",
-                    "--format={{.Repository}}:{{.Tag}}").stdout.split()
-        run("docker", "image", "rm", "--force", NAME, *built, check=False)
+                    "--filter=reference=pcicd-test-*", "--format={{.Repository}}:{{.Tag}}").stdout.split()
+        if built:
+            run("docker", "image", "rm", "--force", *built, check=False)
 
     def shell(self, command, check=True, **options):
         return run("docker", "exec", "-i", NAME, "sh", "-c", command, check=check, **options)
@@ -100,90 +206,76 @@ class Server:
         run("docker", "restart", REGISTRY_NAME)
         wait(lambda: run("curl", "-sS", f"http://{self.registry}/v2/", check=False).returncode == 0)
 
-    def wait_until_on(self):
-        ready = "systemctl is-active docker ssh && systemctl is-system-running | grep -E 'running|degraded'"
-        if not wait(lambda: self.shell(ready, check=False).returncode == 0, 120):
-            raise RuntimeError("The test server did not start.")
+    def is_on(self):
+        return run("curl", "-fsS", "--max-time", "5", f"{self.url}/api/health", check=False).returncode == 0
 
-    def restart(self, abruptly=False):
-        run("docker", "kill" if abruptly else "stop", NAME)
-        run("docker", "start", NAME)
+    def wait_until_on(self):
+        if not wait(self.is_on, 120):
+            raise RuntimeError("Dokploy did not start.\n" + self.shell("docker logs --tail 30 dokploy 2>&1").stdout)
+
+    def restart(self):
+        run("docker", "restart", NAME)
         self.start_registry()
         self.wait_until_on()
 
-    def prepare(self, project, environment, key):
-        """What the README says: install.py, the compose file, its configuration and the credential."""
-        run("docker", "cp", ROOT / "server", f"{NAME}:/srv/server")
-        done = self.install(project, environment, key)
-        folder = f"/opt/{project}/{environment}"
-        compose = (ROOT / "tests" / "server" / "project" / "docker-compose.yml").read_text()
-        self.shell(f"cat > {folder}/docker-compose.yml", input=compose)
-        self.shell(f"cat > {folder}/.env && chgrp gh-deploy {folder}/.env && chmod 640 {folder}/.env",
-                   input=f"APP_ENV={environment}\nPASSWORD={PASSWORD}\n")
-        self.log_in("right")
-        # The line for VPS_KNOWN_HOSTS, once the address is in it.
-        self.identity = done.stdout.splitlines()[-1].replace("<address>", f"[localhost]:{self.port}")
-        return done
 
-    def install(self, project, environment, key, check=True):
-        # Some servers have a stricter umask than the usual one.
-        return self.shell(f"umask 077 && python3 /srv/server/install.py {project} {environment} --key '{key}'",
-                          check=check)
+class Launcher:
+    """Runs the scripts of an environment with the variables that the workflows give them, and looks at its server."""
 
-    def log_in(self, password):
-        login = {"auths": {self.registry: {"auth": base64.b64encode(f"server:{password}".encode()).decode()}}}
-        self.shell("mkdir -p ~gh-deploy/.docker && cat > ~gh-deploy/.docker/config.json"
-                   " && chown -R gh-deploy: ~gh-deploy/.docker", input=json.dumps(login))
+    def __init__(self, server, folder, environment):
+        self.server, self.folder, self.environment = server, folder, environment
+        self.ids = server.prepare(environment)
 
     # What there is on the server.
 
-    def containers(self, project="shop-develop"):
+    def containers(self):
         """The identity of each running container: if it changes, someone touched it."""
-        lines = self.shell(f"docker ps --filter label=com.docker.compose.project={project} --format "
-                           "'{{.Label \"com.docker.compose.service\"}} {{.ID}} {{.Status}}'").stdout.splitlines()
+        lines = self.server.shell(f"docker ps --filter label=com.docker.compose.project={self.ids['app']} --format "
+                                  "'{{.Label \"com.docker.compose.service\"}} {{.ID}} {{.Status}}'").stdout.splitlines()
         return {line.split()[0]: (line.split()[1], "(healthy)" in line) for line in lines}
 
-    def version(self, service="api", project="shop-develop", file="version"):
+    def version(self, service="api", file="version"):
         """What the service itself answers, or None if it is not healthy."""
-        if not self.containers(project).get(service, (None, False))[1]:
+        if not self.containers().get(service, (None, False))[1]:
             return None
-        return self.shell(f"docker exec {project}-{service}-1 cat /www/{file}").stdout.strip()
+        # It may be replaced between both questions.
+        return self.server.shell(f"docker exec {self.ids['app']}-{service}-1 cat /www/{file}",
+                                 check=False).stdout.strip()
 
-    def read(self, file, environment="develop"):
-        return self.shell(f"cat /opt/shop/{environment}/{file}", check=False).stdout
+    def migrations(self):
+        return self.server.shell(f"docker exec {self.ids['app']}-database-1 cat /data/migrations",
+                                 check=False).stdout.split()
 
-    def migrations(self, environment="develop"):
-        return self.shell(f"docker exec shop-{environment}-database-1 cat /data/migrations", check=False).stdout.split()
+    def variables(self):
+        return self.server.ask("environment.one", environmentId=self.ids["environment"])["env"]
 
-    def images(self, repository="shop-api"):
-        return set(re.findall(r"sha256:[0-9a-f]{64}", self.shell(
-            f"docker images --digests --format '{{{{.Digest}}}}' {self.registry}/{OWNER}/{repository}").stdout))
+    def value(self, name):
+        return re.search(rf"^{name}=(.*)$", self.variables(), re.MULTILINE)[1]
 
-    def changing(self, environment="develop"):
-        return json.loads(self.read("deployments.json", environment) or '{"changing": null}')["changing"]
+    def write(self, text):
+        self.server.ask("environment.update", {"environmentId": self.ids["environment"], "env": text})
 
+    def deployments(self):
+        return self.server.ask("deployment.allByCompose", composeId=self.ids["compose"])
 
-class Launcher:
-    """Runs the scripts of an environment with the variables that the workflows give them."""
+    def is_deploying(self, step):
+        return any(item["status"] == "running" and step in item["description"] for item in self.deployments())
 
-    def __init__(self, server, folder, project, environment):
-        self.server, self.folder, self.project, self.environment = server, folder, project, environment
-        self.new_key()
+    # What GitHub does.
 
-    def new_key(self):
-        self.key = self.folder / f"key{next(execution)}"
-        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", self.key)
-        self.public = self.key.with_name(f"{self.key.name}.pub").read_text().strip()
+    def env(self, repository, outputs, **changes):
+        return {
+            "ENVIRONMENT": self.environment, "REPO": f"{OWNER}/{repository}", "ACTOR": OWNER, "OWNER": OWNER,
+            "REF": f"refs/heads/{BRANCH[self.environment]}", "EVENT": "workflow_dispatch", "MINUTE": "6",
+            "REGISTRY": self.server.registry, "GITHUB_OUTPUT": str(outputs), "RUN_ID": str(next(execution)),
+            "GITHUB_STEP_SUMMARY": str(self.folder / "summary.md"), "DOKPLOY_URL": self.server.url,
+            "DOKPLOY_API_KEY": self.ids["key"], "DOKPLOY_ENVIRONMENT_ID": self.ids["environment"],
+            "DOKPLOY_COMPOSE_ID": self.ids["compose"], **changes}
 
-    def launch(self, name, repository, *arguments, **env):
+    def launch(self, name, repository, *arguments, **changes):
         outputs = self.folder / f"outputs{next(execution)}"
         outputs.touch()
-        result = script(name, {
-            "PROJECT": self.project, "ENVIRONMENT": self.environment, "REPO": f"{OWNER}/{repository}",
-            "REF": f"refs/heads/{BRANCH[self.environment]}", "ACTOR": OWNER, "OWNER": OWNER, "RETRY_SECONDS": "0.5",
-            "EVENT": "workflow_dispatch", "REGISTRY": self.server.registry, "GITHUB_OUTPUT": str(outputs),
-            "GITHUB_STEP_SUMMARY": str(self.folder / "summary.md"), **env,
-        }, *arguments)
+        result = script(name, self.env(repository, outputs, **changes), *arguments)
         return result, dict(line.split("=", 1) for line in outputs.read_text().splitlines())
 
     def build(self, name, behavior="healthy", repository="shop-api", version="", **changes):
@@ -192,92 +284,54 @@ class Launcher:
         return self.launch("build.py", repository, **{
             **self.server.docker, "VERSION": version, "COMMIT": commit, "TREE": commit[::-1], "RUN_ID": number,
             "VARIABLES": json.dumps({"NEXT_PUBLIC_VERSION": name, "NEXT_PUBLIC_BEHAVIOR": behavior, "OTHER": "x"}),
-            "RUN_NUMBER": number, "CODE": str(ROOT), "WORKING_DIRECTORY": "tests/server/app", **changes})
+            "RUN_NUMBER": number, "CODE": str(ROOT), "WORKING_DIRECTORY": "tests/app", **changes})
 
-    def image(self, *arguments, **options):
-        result, outputs = self.build(*arguments, **options)
+    def image(self, name, *arguments, version="", **options):
+        """What the previous jobs leave for the one that deploys."""
+        result, outputs = self.build(name, *arguments, version=version, **options)
         if result.returncode:
             raise RuntimeError(result.stdout + result.stderr)
-        return outputs["digest"]
+        commit = hashlib.sha1(name.encode()).hexdigest()
+        return {"VERSION": version, "COMMIT": commit, "TREE": commit[::-1], "EXECUTION": outputs["execution"],
+                "IMAGE_DIGEST": outputs["digest"]}
 
-    def kept(self, repository="shop-api"):
-        """The digests of the versions that ran well."""
-        history = json.loads(self.server.read("deployments.json", self.environment))
-        return {version["image"].split("@")[1] for version in history["versions"][repository]}
-
-    def connection(self):
-        return {"VPS_HOST": "localhost", "VPS_PORT": str(self.server.port), "VPS_USER": "gh-deploy",
-                "VPS_SSH_KEY": self.key.read_text(), "VPS_KNOWN_HOSTS": self.server.identity}
-
-    def deploy(self, digest, repository="shop-api", **changes):
-        return self.launch("server.py", repository, "deploy",
-                           **{**self.connection(), "IMAGE_DIGEST": digest, **changes})
+    def deploy(self, image, repository="shop-api", **changes):
+        return self.launch("dokploy.py", repository, "deploy", **{**image, **changes})
 
     def rollback(self, version, reason="The orders fail", repository="shop-api", **changes):
-        return self.launch("server.py", repository, "rollback",
-                           **{**self.connection(), "VERSION": version, "REASON": reason, **changes})
-
-    def by_hand(self, command):
-        """Someone who has the key, and uses it without the scripts."""
-        return subprocess.run(
-            ["ssh", "-F", "/dev/null", "-i", self.key, "-p", str(self.server.port), "-o", "BatchMode=yes",
-             "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
-             "-o", "LogLevel=ERROR", "gh-deploy@localhost", "--", command],
-            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        return self.launch("dokploy.py", repository, "rollback", VERSION=version, REASON=reason, **changes)
 
 
 def text(outcome):
     return outcome[0].stdout + outcome[0].stderr
 
 
-def good(outcome):
-    return outcome[0].returncode == 0 and not outcome[0].stderr and PASSWORD not in text(outcome)
+def private(launcher, outcome):
+    """Nothing of the server gets to GitHub."""
+    return not any(secret in text(outcome) for secret in (
+        PASSWORD, launcher.ids["key"], launcher.server.url.split("//")[1], launcher.server.registry))
 
 
-def bad(outcome, *expected):
+def good(launcher, outcome):
+    return outcome[0].returncode == 0 and not outcome[0].stderr and private(launcher, outcome)
+
+
+def bad(launcher, outcome, *expected):
     """In red, with a reason, and without anything that the containers said."""
     return (rejected(outcome[0], expected[0]) and all(part in outcome[0].stdout for part in expected)
-            and PASSWORD not in text(outcome))
+            and private(launcher, outcome) and not outcome[1])
 
 
 @contextlib.contextmanager
-def untouched(name, server, *projects):
+def untouched(name, launcher, *services):
     """What was running has to be exactly the same afterwards."""
-    before = [server.containers(project) for project in projects]
+    def look():
+        found = launcher.containers()
+        return {service: found.get(service) for service in services or found}
+    before = look()
     yield
-    after = [server.containers(project) for project in projects]
-    report.check(name, before == after and any(before), before, after)
-
-
-def prepare_the_server(server, develop, staging, other):
-    said = server.prepare("shop", "develop", develop.public).stdout
-    report.check("prepares an environment, and says what is missing", "shop-develop is ready" in said
-                 and "docker login ghcr.io" in said, said)
-    server.prepare("shop", "staging", staging.public)
-    server.prepare("other", "develop", other.public)
-    lines = server.shell("cat ~gh-deploy/.ssh/authorized_keys").stdout.splitlines()
-    report.check("each environment has a key of its own, and nothing else in its line", lines == [
-        f"{develop.public} shop-develop", f"{staging.public} shop-staging", f"{other.public} other-develop"], *lines)
-    session = develop.by_hand("id -un && docker version --format '{{.Server.Os}}'")
-    report.check("it is an ordinary key: it opens a session of gh-deploy, who operates Docker",
-                 session.stdout.split() == ["gh-deploy", "linux"], session.stdout, session.stderr)
-
-    before = server.shell("cat ~gh-deploy/.ssh/authorized_keys").stdout
-    private = develop.key.read_text()
-    for name, arguments in {
-        "the key of another environment": ("shop", "production", develop.public),
-        "a private key": ("shop", "develop", private), "two keys": ("shop", "develop", f"{develop.public}\n{private}"),
-        "a key with options": ("shop", "develop", f'command="sh" {develop.public}'),
-        "an unknown environment": ("shop", "qa", develop.public),
-        "a project that is a path": ("../etc", "develop", develop.public),
-        "a project with a space": ("'shop x'", "develop", develop.public),
-    }.items():
-        done = server.install(*arguments, check=False)
-        report.check(f"does not install {name}", done.returncode != 0 and not done.stdout, done.stdout, done.stderr)
-    done = server.shell("runuser -u gh-deploy -- python3 /srv/server/install.py shop develop --key 'ssh-rsa AAAA'",
-                        check=False)
-    report.check("does not install without being root", "run it with sudo" in done.stderr, done.stderr)
-    report.check("and nothing changed", server.shell("cat ~gh-deploy/.ssh/authorized_keys").stdout == before)
+    after = look()
+    report.check(name, before == after and all(before.values()), before, after)
 
 
 def build_an_image(server, develop, *_):
@@ -331,370 +385,309 @@ def build_an_image(server, develop, *_):
                  result.stdout)
 
 
-def what_the_program_understands(server, develop, *_):
-    image = f"{server.registry}/{OWNER}/shop-api@sha256:" + "a" * 64
-    orders = [
-        "", "id", "shop", "shop develop", "shop develop deploy", "shop develop status", "shop develop restart shop-api",
-        f"deploy {image}", f"shop qa deploy {image}", f"Shop develop deploy {image}", f"../shop develop deploy {image}",
-        f"shop develop deploy {image} x", f"shop develop deploy  {image}", f" shop develop deploy {image}",
-        f"shop develop deploy\n{image}", f"shop develop deploy {image}\ntouch /tmp/INJECTED",
-        f"shop develop deploy {image}; touch /tmp/INJECTED", f"shop develop deploy $(touch /tmp/INJECTED){image}",
-        f"shop develop deploy --privileged/{image}", f"shop develop deploy {image.split('/')[-1]}",
-        f"shop develop deploy {image[:-1]}", f"shop develop deploy {image.upper()}",
-        f"shop develop deploy {image.split('@')[0]}", f"shop develop deploy {image.split('@')[0]}:latest",
-        f"shop develop rollback {image} && id", "shop develop status shop-api; id", "shop develop status shop-api web",
-        "--recover-all shop", "a" * 20000,
-    ]
-    refusal = json.dumps({"failed": "The order was not understood. Nothing was changed."})
-    answers = {order: develop.by_hand(f"{PROGRAM} {shlex.quote(order)}") for order in orders}
-    wrong = {order: answer.stdout + answer.stderr for order, answer in answers.items()
-             if (answer.returncode, answer.stdout.strip()) != (1, refusal)}
-    report.check(f"does not understand {len(orders)} orders with another format", not wrong, wrong)
-
-    digest = image.split("@")[1]
-    for name, project in {"a command": "shop; touch /tmp/INJECTED;", "a path": "../shop", "nothing": ""}.items():
-        outcome = develop.deploy(digest, PROJECT=project)
-        report.check(f"GitHub does not send {name} as the project", bad(outcome, "is not the name of a project")
-                     and "server |" not in text(outcome), text(outcome))
-    outcome = develop.deploy("sha256:$(touch /tmp/INJECTED)`touch /tmp/INJECTED`;touch /tmp/INJECTED")
-    report.check("what it sends gets there as it is, without the shell of the server reading it",
-                 bad(outcome, "The order was not understood"), text(outcome))
-    report.check("and nothing was executed", server.shell("ls /tmp/INJECTED", check=False).returncode != 0)
-    for name, changes in {"another project": {"PROJECT": "stock"},
-                          "production": {"ENVIRONMENT": "production", "REF": "refs/heads/master"}}.items():
-        outcome = develop.deploy(digest, **changes)
-        report.check(f"says that the server has nothing for {name}", bad(
-            outcome, "This server has nothing prepared for", "Nothing was changed."), text(outcome))
+def sha(name):
+    return hashlib.sha1(name.encode()).hexdigest()
 
 
-def a_version_after_another(server, develop, staging, other):
-    report.check("with nothing deployed, there is nothing to go back to",
-                 bad(develop.rollback("1.0.0"), 'There is no version "1.0.0"', "there is: nothing"))
-    first = develop.image("v1")
-    outcome = develop.deploy(first)
-    report.check("deploys the first version", good(outcome) and server.version() == "v1" and not outcome[1],
-                 text(outcome), outcome[1])
-    report.check("starts what uses the image and what it needs, but not what is started by hand",
-                 sorted(server.containers()) == ["api", "database", "worker"], server.containers())
-    report.check("the migrations go first", server.migrations() == ["v1"] and server.version(file="migrated") == "v1",
-                 server.migrations())
+def the_first_versions(server, develop, staging):
+    outcome = develop.deploy(develop.image("w1", repository="shop-web"), "shop-web")
+    report.check("a first version, although the other repository does not have one yet", good(develop, outcome)
+                 and develop.version("web") == "w1" and "api" not in develop.containers() and not outcome[1],
+                 text(outcome), develop.containers(), outcome[1])
+    report.check("without migrations of its own, it does not run the ones of the other", not develop.migrations()
+                 and "Migrations" not in text(outcome), develop.migrations())
+    with untouched("another repository does not touch it, nor the database", develop, "web", "database"):
+        image = develop.image("v1")
+        outcome = develop.deploy(image)
+    report.check("a first version with migrations", good(develop, outcome) and develop.version() == "v1"
+                 and develop.version("worker") == "v1" and develop.migrations() == ["v1"], text(outcome),
+                 develop.containers(), develop.migrations())
+    outcome = develop.deploy(develop.image("v2"))
+    report.check("the next one: the migrations go first, and it says what was there before", good(develop, outcome)
+                 and develop.version() == "v2" and develop.version(file="migrated") == "v2"
+                 and outcome[1] == {"previous": f"{sha('v1')[:7]}-{image['EXECUTION']}",
+                                    "previous-digest": image["IMAGE_DIGEST"]}, text(outcome), outcome[1])
+    variables = develop.variables()
+    report.check("the variables stay as they have to: with the versions, without migrations, and with what a person "
+                 "wrote", variables.startswith("# A person wrote this.\n") and variables.endswith("\nOTHER=1")
+                 and develop.value("COMPOSE_PROFILES") == "SHOP_API,SHOP_WEB"
+                 and develop.value("SHOP_API_MIGRATE_IMAGE") == "" and "is changing" not in variables
+                 and variables.count("# Ran well: SHOP_API_IMAGE=") == 2, variables)
+    outcome = staging.deploy(staging.image("s1", version="1.4.0"))
+    report.check("another environment has its own", good(staging, outcome) and staging.version() == "s1"
+                 and staging.migrations() == ["s1"] and develop.version() == "v2", text(outcome))
 
-    staging.deploy(staging.image("s1", version="1.0.0"))
-    other.deploy(other.image("o1"))
-    database = server.containers()["database"]
-    server.shell("sed -i 's/sleep infinity/sleep 999999/' /opt/shop/develop/docker-compose.yml")
-    with untouched("nothing else changes, in another environment or in another project", server, "shop-staging",
-                   "other-develop"):
-        outcome = develop.deploy(develop.image("v2"))
-    report.check("deploys the next one, and says what was there", good(outcome) and server.version() == "v2"
-                 and server.version("worker") == "v2" and outcome[1].get("previous-digest") == first
-                 and re.fullmatch(r"[0-9a-f]{7}-[0-9]+", outcome[1]["previous"]), text(outcome), outcome[1])
-    report.check("does not touch the database, although its part of the compose file changed",
-                 server.containers()["database"] == database, server.containers())
-    report.check("deployment.env has the image that is running", server.read("deployment.env").count("@sha256:") == 1
-                 and first not in server.read("deployment.env"), server.read("deployment.env"))
 
-
-def versions_that_fail(server, develop, staging, *_):
-    running, images = server.version(), server.images()
-    for name, behavior, reasons in [
-        ("is never healthy", "unhealthy", ["is not healthy (api is unhealthy, worker is unhealthy)"]),
-        ("ends as soon as it starts", "crash", ["The new version is not healthy (api is"]),
-    ]:
-        outcome = develop.deploy(develop.image(behavior, behavior))
-        report.check(f"a version that {name}: in red, and the previous one stays", server.version() == running
-                     and bad(outcome, *reasons, "The previous version is running.", "/opt/shop/develop/logs/"),
-                     text(outcome), server.version())
-        report.check("does not leave its image", server.images() == images, server.images())
-    logs = server.shell("cat /opt/shop/develop/logs/*.log").stdout
-    report.check("what it said is on the server, and not on GitHub", f"with the password {PASSWORD}" in logs, logs)
-
-    with untouched("if migrate fails, nothing is started or stopped", server, "shop-develop"):
+def versions_that_fail(server, develop, staging):
+    image = develop.value("SHOP_API_IMAGE")
+    for name, behavior in [("is never healthy", "unhealthy"), ("ends as soon as it starts", "crash")]:
+        with untouched(f"a version that {name} does not touch the other repository", develop, "web", "database"):
+            outcome = develop.deploy(develop.image(behavior, behavior))
+        report.check("in red, and the previous one is running again", develop.version() == "v2"
+                     and bad(develop, outcome, "did not work. The previous version is running again.")
+                     and develop.value("SHOP_API_IMAGE") == image and "is changing" not in develop.variables(),
+                     text(outcome), develop.version(), develop.variables())
+    with untouched("if the migrations fail, nothing is started or stopped", develop):
         outcome = develop.deploy(develop.image("bad migration", "migration-fails"))
-    report.check("and it says so", bad(outcome, "migrate failed, so the new version was not started",
-                                       "The previous version is running."), text(outcome))
+    report.check("and it says so", bad(develop, outcome, "The migrations of develop-", "What was running never stopped"),
+                 text(outcome))
 
-    with untouched("none of these touches what is running", server, "shop-develop"):
-        outcome = develop.deploy("sha256:" + "0" * 64)
-        report.check("rejects an image that is not in the registry", bad(outcome, "is not in the registry"),
+    later = develop.image("later")
+    with untouched("none of these touches what is running", develop):
+        outcome = develop.deploy({**later, "IMAGE_DIGEST": "sha256:" + "0" * 64})
+        report.check("an image that is not in the registry", bad(develop, outcome, "The migrations of develop-"),
                      text(outcome))
-        outcome = develop.deploy(staging.image("for staging"))
-        report.check("rejects an image of another environment", bad(outcome, "was not built for develop"),
-                     text(outcome))
-        outcome = develop.deploy(develop.image("no health", repository="shop-unchecked"), "shop-unchecked")
-        report.check("rejects a service without a health check", bad(outcome, "unchecked: there is no health check"),
-                     text(outcome))
-        outcome = develop.deploy(develop.image("no service", repository="shop-app"), "shop-app")
-        report.check("rejects a service that is not in the compose file", bad(outcome, "uses ${SHOP_APP_IMAGE}"),
-                     text(outcome))
-        old = json.loads(server.read("deployments.json"))["versions"]["shop-api"][1]["image"].split("@")[1]
-        outcome = develop.deploy(old)
-        report.check("rejects going back without saying why", bad(outcome, "launch the rollback"), text(outcome))
-
-        digest = develop.image("later")
-        server.log_in("expired")
-        outcome = develop.deploy(digest)
-        report.check("says that the credential of the registry does not work", bad(
-            outcome, "The registry rejected the credential of the server"), text(outcome))
-        server.log_in("right")
+        outcome = develop.deploy({**later, "IMAGE_DIGEST": ""})
+        report.check("no image", bad(develop, outcome, "The image to deploy did not get here"), text(outcome))
+        outcome = develop.deploy(develop.image("no variable", repository="shop-app"), "shop-app")
+        report.check("a repository that nobody prepared", bad(
+            develop, outcome, "do not have SHOP_APP_IMAGE", "Nothing was changed."), text(outcome))
         run("docker", "stop", REGISTRY_NAME)
-        outcome = develop.deploy(digest)
-        report.check("says that the registry does not answer", bad(outcome, "the registry did not answer"),
+        outcome = develop.deploy(later)
+        report.check("a registry that does not answer", bad(develop, outcome, "The migrations of develop-"),
                      text(outcome))
         server.start_registry()
-
-        compose = server.read("docker-compose.yml")
-        server.shell("echo 'services: [' > /opt/shop/develop/docker-compose.yml")
-        outcome = develop.deploy(digest)
-        report.check("says that the compose file is wrong", bad(
-            outcome, "The compose file of shop-develop has an error"), text(outcome))
-        server.shell("cat > /opt/shop/develop/docker-compose.yml", input=compose)
-    report.check("leaves no image of what failed", server.images() == images and not server.images("shop-app")
-                 and not server.images("shop-unchecked"), server.images())
-
+        file = "/etc/dokploy/test/infra/compose/compose.yaml"
+        commit = "docker exec dokploy git -C /etc/dokploy/test/infra commit --quiet --all --message x"
+        server.shell(f"cp {file} /secrets/compose && echo 'services: [' > {file} && {commit}")
+        outcome = develop.deploy(later)
+        report.check("a compose file with an error", bad(develop, outcome, "The migrations of develop-"),
+                     text(outcome))
+        server.shell(f"cp /secrets/compose {file} && {commit}")
+        service = {"composeId": develop.ids["compose"], "createEnvFile": True}
+        before = server.ask("compose.one", composeId=develop.ids["compose"])["env"]
+        server.ask("compose.saveEnvironment", {**service, "env": re.sub("SHOP_API_IMAGE=.*\n", "", before)})
+        outcome = develop.deploy(later)
+        report.check("a service that does not use the variable of the image", bad(
+            develop, outcome, "The migrations of develop-"), text(outcome))
+        server.ask("compose.saveEnvironment", {**service, "env": before})
     outcome = staging.deploy(staging.image("bad web", "crash", "shop-web"), "shop-web")
-    report.check("a first version that fails leaves nothing running", bad(
-        outcome, "There was no previous version, so nothing is running.")
-        and "web" not in server.containers("shop-staging")
-        and "SHOP_WEB" not in server.read("deployment.env", "staging"), text(outcome))
-    outcome = develop.deploy(digest)
-    report.check("after all of this, a good version is deployed", good(outcome) and server.version() == "later",
-                 text(outcome))
+    report.check("a first version that fails: there is nothing to go back to, and it says so", bad(
+        staging, outcome, "There is no previous version") and staging.value("SHOP_WEB_IMAGE") == ""
+        and staging.value("COMPOSE_PROFILES") == "SHOP_API", text(outcome), staging.variables())
+    outcome = staging.deploy(staging.image("s2", version="1.5.0"))
+    report.check("what the other one left broken does not stop this one", good(staging, outcome)
+                 and staging.version() == "s2", text(outcome))
+    outcome = develop.deploy(later)
+    report.check("after all of this, a good version is deployed", good(develop, outcome)
+                 and develop.version() == "later", text(outcome))
 
 
-def the_last_three(server, develop, *_):
-    others = server.images() - develop.kept()
-    digests = [develop.image(f"k{number}") for number in range(4)]
-    outcomes = [develop.deploy(digest) for digest in digests]
-    report.check("four versions, one after the other", all(map(good, outcomes)) and server.version() == "k3",
-                 *map(text, outcomes))
-    report.check("the last three stay on the server, and the images of the others too",
-                 server.images() == others | set(digests[1:]) and len(others) == 2, server.images(), others, digests)
-    outcome = develop.rollback(hashlib.sha1(b"k0").hexdigest()[:7])
-    report.check("one that is not there: changes nothing, and says which ones there are", bad(
-        outcome, "Nothing was changed.", *(hashlib.sha1(f"k{number}".encode()).hexdigest()[:7] for number in (1, 2, 3)))
-        and server.version() == "k3", text(outcome))
-    return digests
+def when_the_current_one_does_not_work(server, develop, *_):
+    database = f"docker exec {develop.ids['app']}-database-1"
+    outcome = develop.deploy(develop.image("fragile", "breakable"))
+    assert good(develop, outcome), text(outcome)
+    server.shell(f"{database} touch /data/broken && docker restart {develop.ids['app']}-api-1")
+    outcome = develop.deploy(develop.image("unhealthy", "unhealthy"))
+    report.check("if neither works, it says it loud", bad(
+        develop, outcome, "GOING BACK TO THE PREVIOUS VERSION DID NOT WORK, so develop may be down"), text(outcome))
+    outcome = develop.deploy(develop.image("fixed"))
+    report.check("the correction is deployed over a version that does not work", good(develop, outcome)
+                 and develop.version() == "fixed", text(outcome))
+    server.shell(f"{database} rm /data/broken")
 
 
-def going_back(server, develop, staging, *_):
-    digests = the_last_three(server, develop)
-    commits = [hashlib.sha1(f"k{number}".encode()).hexdigest() for number in range(4)]
-    migrations = server.migrations()
-    with untouched("going back in develop does not touch staging", server, "shop-staging"):
-        outcome = develop.rollback(commits[2][:7])
-    report.check("goes back to the version that was asked for, with the same digest", good(outcome)
-                 and server.version() == "k2" and digests[2] in server.read("deployment.env")
-                 and outcome[1]["digest"] == digests[2] and outcome[1]["commit"] == commits[2]
-                 and outcome[1]["tree"] == commits[2][::-1] and outcome[1].get("previous-digest") == digests[3],
-                 text(outcome), outcome[1])
-    report.check("does not run the migrations", server.migrations() == migrations, server.migrations())
-    server.restart()
-    report.check("after a restart, it is still that one", wait(lambda: server.version() == "k2")
-                 and wait(lambda: server.version(project="shop-staging") == "s1"), server.version())
-    outcome = develop.deploy(develop.image("k4"))
-    report.check("the correction that comes later replaces it", good(outcome) and server.version() == "k4",
-                 text(outcome))
-
+def going_back(server, develop, staging):
+    images = [develop.image(f"k{number}") for number in range(4)]
+    outcomes = [develop.deploy(image) for image in images]
+    report.check("four versions, one after the other", all(good(develop, outcome) for outcome in outcomes)
+                 and develop.version() == "k3", *map(text, outcomes))
+    outcome = develop.rollback(sha("k0")[:7])
+    report.check("only the last three stay: with another one, says which ones there are", bad(
+        develop, outcome, "Nothing was changed.", *(sha(f"k{number}")[:7] for number in (1, 2, 3)), "(running)")
+        and sha("k0")[:7] not in text(outcome).split("there is:")[1] and develop.version() == "k3", text(outcome))
+    migrations = develop.migrations()
+    with untouched("going back does not touch the other repository", develop, "web", "database"):
+        outcome = develop.rollback(sha("k2")[:7])
+    report.check("goes back to the version that was asked for, with the same digest", good(develop, outcome)
+                 and develop.version() == "k2" and outcome[1]["digest"] == images[2]["IMAGE_DIGEST"]
+                 and outcome[1]["commit"] == sha("k2") and outcome[1]["tree"] == sha("k2")[::-1]
+                 and outcome[1]["execution"] == images[2]["EXECUTION"] and outcome[1]["version"] == ""
+                 and outcome[1]["previous-digest"] == images[3]["IMAGE_DIGEST"], text(outcome), outcome[1])
+    report.check("does not run the migrations", develop.migrations() == migrations, develop.migrations())
     for name, version, reason, expected in [
-        ("without a reason", commits[2][:7], "  ", "why: the reason stays in the record"),
+        ("without a reason", sha("k3")[:7], "  ", "why: the reason stays in the record"),
         ("without a version", "", "x", "Write which version to go back to"),
-        ("to the one that is running", hashlib.sha1(b"k4").hexdigest(), "x", "is already running"),
+        ("to the one that is running", sha("k2"), "x", "is already running"),
         ("to something that is not a version", "x'; touch /tmp/INJECTED; '", "x", "There is no version"),
     ]:
-        report.check(f"does not go back {name}", bad(develop.rollback(version, reason), expected)
-                     and server.version() == "k4")
-    outcome = develop.rollback(commits[2], ACTOR="other", REF="refs/heads/staging")
-    report.check("does not go back from another branch", bad(outcome, "is only launched from the develop branch"),
-                 text(outcome))
-
-    server.shell(f"docker image rm {server.registry}/{OWNER}/shop-api@{digests[2]}")
-    outcome = develop.rollback(commits[2])
-    report.check("downloads the image again if someone deleted it", good(outcome) and server.version() == "k2",
-                 text(outcome))
+        report.check(f"does not go back {name}", bad(develop, develop.rollback(version, reason), expected)
+                     and develop.version() == "k2")
+    outcome = develop.rollback(sha("k3"), ACTOR="other", REF="refs/heads/staging")
+    report.check("does not go back from another branch", bad(
+        develop, outcome, "is only launched from the develop branch"), text(outcome))
 
     # Several builds of the same version, as when a release is corrected while it is being validated.
-    for name, version in [("r1", "1.4.0"), ("r2", "1.5.0"), ("r3", "1.5.0")]:
-        outcome = staging.deploy(staging.image(name, version=version))
-        assert good(outcome), text(outcome)
+    outcome = staging.deploy(staging.image("s3", version="1.5.0"))
+    assert good(staging, outcome), text(outcome)
     outcome = staging.rollback("1.5.0")
-    report.check("if two have that version, asks for the tag", bad(outcome, 'More than one is "1.5.0"')
-                 and server.version(project="shop-staging") == "r3", text(outcome))
+    report.check("if two have that version, asks for the tag", bad(staging, outcome, 'More than one is "1.5.0"')
+                 and staging.version() == "s3", text(outcome))
     tag = re.search(r"staging-1\.5\.0-\S+(?= \(running\))", text(outcome))[0]
     outcome = staging.rollback("v1.4.0")
-    report.check("goes back by the number of the version", good(outcome)
-                 and server.version(project="shop-staging") == "r1" and outcome[1]["version"] == "1.4.0"
-                 and f"staging-{outcome[1]['previous']}" == tag, text(outcome), outcome[1])
+    report.check("goes back by the number of the version", good(staging, outcome) and staging.version() == "s1"
+                 and outcome[1]["version"] == "1.4.0" and f"staging-{outcome[1]['previous']}" == tag, text(outcome),
+                 outcome[1])
     outcome = staging.rollback(tag)
-    report.check("and forward again, by the whole tag", good(outcome)
-                 and server.version(project="shop-staging") == "r3", text(outcome))
-
-    develop.deploy(develop.image("fragile", "breakable"))
-    develop.deploy(develop.image("solid"))
-    server.shell("docker exec shop-develop-database-1 touch /data/broken")
-    outcome = develop.rollback(hashlib.sha1(b"fragile").hexdigest())
-    report.check("if the one that was asked for does not work anymore, the current one stays", bad(
-        outcome, "is not healthy (api is unhealthy, worker is unhealthy)", "The previous version is running.")
-        and server.version() == "solid", text(outcome))
+    report.check("and forward again, by the whole tag", good(staging, outcome) and staging.version() == "s3",
+                 text(outcome))
+    server.restart()
+    report.check("after a restart of the server, everything comes back with the same version",
+                 wait(lambda: develop.version() == "k2" and develop.version("web") == "w1"
+                      and staging.version() == "s3") is True, develop.containers(), staging.containers())
 
 
-def lost_connections(server, develop, *_):
-    """The server finishes what it started, or goes back. It never stays half done."""
-    def cut():
-        # With the brackets, it does not find itself.
-        server.shell("pkill -KILL -f 'sshd: gh-deplo[y]'")
+def runs_that_do_not_end(server, develop, *_):
+    """A person cancels, GitHub loses the machine, or Dokploy is restarted."""
+    def start(image, repository="shop-api", **changes):
+        outputs = develop.folder / f"outputs{next(execution)}"
+        outputs.touch()
+        return subprocess.Popen(
+            [sys.executable, ROOT / "scripts" / "dokploy.py", "deploy"], stdout=subprocess.PIPE, text=True,
+            stderr=subprocess.PIPE, env={"PATH": os.environ["PATH"], "PYTHONDONTWRITEBYTECODE": "1",
+                                         **develop.env(repository, outputs, **{**image, **changes})})
 
-    def launched(digest, **changes):
-        outcomes = []
-        thread = threading.Thread(target=lambda: outcomes.append(develop.deploy(digest, **changes)))
-        thread.start()
-        if not wait(server.changing, 30):
-            raise RuntimeError("The deployment did not start.")
-        return thread, outcomes
+    def end(process):
+        said = process.communicate(timeout=120)
+        return subprocess.CompletedProcess([], process.returncode, *said), {}
 
-    before = len(server.migrations())
-    thread, outcomes = launched(develop.image("cut", "slow-migration"))
-    cut()
-    thread.join()
-    report.check("connects again, and gets how it ended", good(outcomes[0]) and server.version() == "cut"
-                 and "The connection was lost. Trying again." in text(outcomes[0])
-                 and outcomes[0][1].get("previous", "").startswith(hashlib.sha1(b"solid").hexdigest()[:7]),
-                 text(outcomes[0]), outcomes[0][1])
-    report.check("without doing it twice", server.migrations()[before:] == ["cut"], server.migrations())
+    with untouched("cancelled during the migrations: nothing is started or stopped", develop):
+        process = start(develop.image("cancelled", "slow-migration"))
+        assert wait(lambda: develop.is_deploying("migrations")), end(process)
+        process.send_signal(signal.SIGINT)
+        outcome = end(process)
+        wait(lambda: not develop.is_deploying("migrations"))
+    report.check("and it says so", bad(develop, outcome, "It was cancelled before the new version")
+                 and "is changing" not in develop.variables(), text(outcome), develop.variables())
 
-    for name, behavior, version, expected in [
-        ("a good version is left running", "slow", "alone", "alone"),
-        ("a bad one goes back", "unhealthy", "alone and bad", "alone"),
-    ]:
-        digest = develop.image(version, behavior)
-        order = subprocess.Popen(
-            ["ssh", "-F", "/dev/null", "-i", develop.key, "-p", str(server.port), "-o", "BatchMode=yes",
-             "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null", "gh-deploy@localhost",
-             f"{PROGRAM} shop develop deploy {server.registry}/{OWNER}/shop-api@{digest}"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        wait(server.changing, 30)
-        cut()
-        order.wait()
-        report.check(f"if nobody comes back, {name}", wait(lambda: not server.changing(), 60) is True
-                     and server.version() == expected, server.version(), server.read("deployments.json"))
+    process = start(develop.image("cancelled later", "slow"))
+    assert wait(lambda: develop.is_deploying("version")), end(process)
+    time.sleep(2)
+    begun = time.monotonic()
+    process.send_signal(signal.SIGINT)
+    outcome = end(process)
+    report.check("cancelled during the version: leaves the order to go back, in the seconds that GitHub gives",
+                 bad(develop, outcome, "It was cancelled. Dokploy has the order") and time.monotonic() - begun < 5
+                 and develop.value("COMPOSE_PROFILES") == "SHOP_API,SHOP_WEB", text(outcome), develop.variables())
+    report.check("and Dokploy goes back", wait(lambda: develop.version() == "k2") is True, develop.containers(),
+                 develop.deployments())
+    wait(lambda: not develop.is_deploying(""))
 
-    thread, outcomes = launched(develop.image("killed", "slow"))
-    server.shell("pkill -KILL -f 'receive[r].py'")
-    thread.join()
-    report.check("if the program of the server dies, the next order puts it in order", good(outcomes[0])
-                 and "The last deployment was interrupted. The previous version is running." in text(outcomes[0])
-                 and server.version() == "killed" and not server.changing(), text(outcomes[0]))
+    # Its note says that the others have to wait, and until when.
+    process = start(develop.image("lost", "unhealthy"), MINUTE="0.4")
+    assert wait(lambda: develop.is_deploying("version")), end(process)
+    process.kill()
+    process.communicate()
+    works = re.search(r"works is (\S+)", develop.variables())[1]
+    outcome = develop.deploy(develop.image("w2", repository="shop-web"), "shop-web")
+    report.check("if the machine of GitHub is lost, another repository waits, and then goes on",
+                 good(develop, outcome) and "Waiting for the turn: GitHub is changing SHOP_API_IMAGE" in text(outcome)
+                 and "SHOP_API_IMAGE never ended" in text(outcome) and develop.version("web") == "w2"
+                 and develop.value("SHOP_API_IMAGE") == works, text(outcome), develop.variables())
+    outcome = develop.deploy(develop.image("found"))
+    report.check("and the next version of the first one is deployed", good(develop, outcome)
+                 and develop.version() == "found", text(outcome))
 
-    digest = develop.image("restarted", "slow")
-    thread, outcomes = launched(digest, RETRY_SECONDS="0.01")
-    wait(lambda: server.changing()["started"], 30)
-    time.sleep(1)
-    server.restart(abruptly=True)
-    thread.join()
-    report.check("if the server goes down in the middle, it comes back with the previous version",
-                 wait(lambda: server.version() == "killed" and not server.changing())
-                 and outcomes[0][0].returncode == 1, text(outcomes[0]), server.version(),
-                 server.shell("systemctl status platform-cicd-recover --no-pager", check=False).stdout)
-    report.check("and does not leave the image of the other one", wait(lambda: digest not in server.images(), 10),
-                 server.images())
+    process = start(develop.image("lost again", "unhealthy"))
+    assert wait(lambda: develop.is_deploying("version")), end(process)
+    process.kill()
+    process.communicate()
+    outcome = develop.deploy(develop.image("bad too", "crash"))
+    report.check("if it is launched again and fails, it knows which one worked", bad(
+        develop, outcome, "The previous version is running again.") and develop.version() == "found", text(outcome),
+        develop.containers())
+
+    process = start(develop.image("restarted", "slow"))
+    assert wait(lambda: develop.is_deploying("version")), end(process)
+    server.shell("docker restart dokploy")
+    outcome = end(process)
+    server.wait_until_on()
+    report.check("if Dokploy is restarted in the middle, it goes back when it answers again", bad(
+        develop, outcome, "was cancelled in Dokploy. The previous version is running again.")
+        and develop.version() == "found", text(outcome), develop.version(), develop.deployments()[:3])
 
 
-def two_at_once(server, develop, staging, *_):
-    digests = {"shop-api": develop.image("together", "slow-migration"),
-               "shop-web": develop.image("web", "slow", "shop-web")}
-    outcomes, times = {}, {}
+def two_at_once(server, develop, staging):
+    images = {"shop-api": develop.image("together", "slow-migration"),
+              "shop-web": develop.image("w3", "slow", "shop-web")}
+    outcomes = {}
 
-    def launch(name, launcher, digest, repository):
-        start = time.monotonic()
-        outcomes[name] = launcher.deploy(digest, repository)
-        times[name] = time.monotonic() - start
+    def launch(name, launcher, image, repository):
+        outcomes[name] = launcher.deploy(image, repository)
 
-    threads = [threading.Thread(target=launch, args=(repository, develop, digest, repository))
-               for repository, digest in digests.items()]
-    threads.append(threading.Thread(target=launch, args=("staging", staging, staging.image("s2", version="1.6.0"),
-                                                         "shop-api")))
-    threads[0].start()
-    wait(server.changing, 30)
-    for thread in threads[1:]:
+    threads = [threading.Thread(target=launch, args=(repository, develop, image, repository))
+               for repository, image in images.items()]
+    threads.append(threading.Thread(target=launch, args=(
+        "staging", staging, staging.image("s4", version="1.6.0"), "shop-api")))
+    for thread in threads:
         thread.start()
     for thread in threads:
         thread.join()
-    report.check("two repositories deploy one at a time, and both end well", good(outcomes["shop-api"])
-                 and good(outcomes["shop-web"]) and "Waiting for another deployment" in text(outcomes["shop-web"])
-                 and "Waiting" not in text(outcomes["shop-api"]) and server.version() == "together"
-                 and server.version("web") == "web", *map(text, outcomes.values()))
-    report.check("another environment does not wait for them", good(outcomes["staging"])
-                 and "Waiting" not in text(outcomes["staging"]) and times["staging"] < times["shop-web"],
-                 text(outcomes["staging"]), times)
-    with untouched("the same order again changes nothing", server, "shop-develop"):
-        outcome = develop.deploy(digests["shop-api"])
-    report.check("and gets the same answer", good(outcome) and outcome[1] == outcomes["shop-api"][1], text(outcome),
-                 outcome[1], outcomes["shop-api"][1])
+    waited = [name for name, outcome in outcomes.items() if "Waiting for the turn" in text(outcome)]
+    report.check("two repositories at the same time: one waits for the other, and both end well",
+                 good(develop, outcomes["shop-api"]) and good(develop, outcomes["shop-web"])
+                 and develop.version() == "together" and develop.version("web") == "w3"
+                 and len(waited) == 1 and "staging" not in waited, waited, *map(text, outcomes.values()))
+    report.check("another environment does not wait for their turn", good(staging, outcomes["staging"])
+                 and staging.version() == "s4", text(outcomes["staging"]))
 
 
-def the_identity_and_the_keys(server, develop, staging, *_):
-    digest = develop.image("identity")
-    sessions = server.shell("journalctl --unit ssh --no-pager | grep -c 'Accepted publickey'").stdout
-    with untouched("none of these touches what is running", server, "shop-develop"):
-        port, stranger = server.port, develop.folder / "stranger"
-        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "", "-f", stranger)
-        identity = stranger.with_name("stranger.pub").read_text().strip()
-        for name, known in {"another identity": f"[localhost]:{port} {identity}", "nobody we know": f"other {identity}"
-                            }.items():
-            outcome = develop.deploy(digest, VPS_KNOWN_HOSTS=known)
-            report.check(f"stops if the server has {name}", bad(
-                outcome, "The server is not the one in VPS_KNOWN_HOSTS"), text(outcome))
-        report.check("before showing it the key", server.shell(
-            "journalctl --unit ssh --no-pager | grep -c 'Accepted publickey'").stdout == sessions)
+def the_keys(server, develop, staging):
+    image = develop.image("keys")
+    with untouched("none of these touches what is running", develop), untouched("nor in staging", staging):
+        before = develop.variables(), staging.variables()
         for name, changes, expected in [
-            ("a key that the server does not know", {"VPS_SSH_KEY": stranger.read_text()},
-             "does not accept VPS_SSH_KEY"),
-            ("another user", {"VPS_USER": "root"}, "does not accept VPS_SSH_KEY for VPS_USER"),
-            ("half a key", {"VPS_SSH_KEY": develop.key.read_text()[:200]}, "is not a complete private key"),
-            ("a server that is off", {"VPS_PORT": str(free_port()), "RETRY_SECONDS": "0.01"}, "does not answer"),
-            ("no address", {"VPS_HOST": ""}, "did not get here"),
+            ("a key that does not exist", {"DOKPLOY_API_KEY": "x" * 40}, "Dokploy rejects DOKPLOY_API_KEY"),
+            ("the key of another environment", {"DOKPLOY_API_KEY": staging.ids["key"]},
+             "Dokploy rejects DOKPLOY_API_KEY"),
+            ("everything of another environment", {
+                "DOKPLOY_API_KEY": staging.ids["key"], "DOKPLOY_COMPOSE_ID": staging.ids["compose"],
+                "DOKPLOY_ENVIRONMENT_ID": staging.ids["environment"]}, "DOKPLOY_ENVIRONMENT_ID is not develop"),
+            ("the service of another environment", {"DOKPLOY_COMPOSE_ID": staging.ids["compose"]},
+             "DOKPLOY_COMPOSE_ID is not a service of develop"),
+            ("an environment that does not exist", {"DOKPLOY_ENVIRONMENT_ID": "nothing"},
+             "Dokploy does not have the environment"),
         ]:
-            outcome = develop.deploy(digest, **changes)
-            report.check(f"says that there is {name}", bad(outcome, expected) and "localhost" not in text(outcome),
+            outcome = develop.deploy(image, **changes)
+            report.check(f"says that it has {name}", bad(develop, outcome, expected, "Nothing was changed."),
                          text(outcome))
-        server.shell("mv /usr/local/lib/platform-cicd /usr/local/lib/platform-cicd.old")
-        outcome = develop.deploy(digest)
-        report.check("says that the program is not installed", bad(outcome, "the program that deploys is not there"),
-                     text(outcome))
-        server.shell("mv /usr/local/lib/platform-cicd.old /usr/local/lib/platform-cicd")
-    outcome = develop.deploy(digest, VPS_SSH_KEY=develop.key.read_text().strip().replace("\n", "\r\n"))
-    report.check("a key pasted from Windows works", good(outcome) and server.version() == "identity", text(outcome))
+        report.check("and nothing was written", before == (develop.variables(), staging.variables()))
+    for name, call in {
+        "read the variables of the service": ("compose.one", None, {"composeId": staging.ids["compose"]}),
+        "deploy it": ("compose.deploy", {"composeId": staging.ids["compose"]}, {}),
+        "change its variables": ("environment.update", {"environmentId": staging.ids["environment"], "env": "x"}, {}),
+    }.items():
+        try:
+            answer = server.ask(call[0], call[1], key=develop.ids["key"], **call[2])
+        except RuntimeError as error:
+            answer = error
+        report.check(f"with the key of develop, nobody can {name} in staging", isinstance(answer, RuntimeError), answer)
+    old = dict(develop.ids)
+    develop.ids.update(server.new_key(develop.ids["environment"], develop.ids["compose"]))
+    outcome = develop.deploy(image)
+    report.check("a new key deploys", good(develop, outcome) and develop.version() == "keys", text(outcome))
+    server.ask("user.deleteApiKey", {"apiKeyId": old["key_id"]})
+    outcome = develop.deploy(image, DOKPLOY_API_KEY=old["key"])
+    report.check("the old one, once it is deleted, does not", bad(develop, outcome, "Dokploy rejects DOKPLOY_API_KEY"),
+                 text(outcome))
 
-    old = develop.key
-    develop.new_key()
-    with untouched("changing the key of develop does not touch anything", server, "shop-develop", "shop-staging"):
-        server.install("shop", "develop", develop.public)
-    outcome = develop.deploy(develop.image("rotated"))
-    report.check("the new key deploys", good(outcome) and server.version() == "rotated", text(outcome))
-    outcome = develop.deploy(digest, VPS_SSH_KEY=old.read_text())
-    report.check("the old one does not", bad(outcome, "does not accept VPS_SSH_KEY"), text(outcome))
-    report.check("and the one of staging still works", staging.by_hand(
-        f"{PROGRAM} shop staging status shop-api").returncode == 0)
-    report.check("nothing was left in the middle, and nothing was injected", not server.changing()
-                 and server.shell("ls /tmp/INJECTED", check=False).returncode != 0)
 
-
-CASES = [prepare_the_server, build_an_image, what_the_program_understands, a_version_after_another, versions_that_fail,
-         going_back, lost_connections, two_at_once, the_identity_and_the_keys]
+CASES = [build_an_image, the_first_versions, versions_that_fail, when_the_current_one_does_not_work, going_back,
+         runs_that_do_not_end, two_at_once, the_keys]
 
 
 def main():
     with tempfile.TemporaryDirectory(prefix="pcicd-test-") as temporary:
         folder = pathlib.Path(temporary).resolve()
-        server = Server(folder)
+        server = None
         try:
-            launchers = [Launcher(server, folder, *where) for where in (
-                ("shop", "develop"), ("shop", "staging"), ("other", "develop"))]
+            server = Server(folder)
+            launchers = [Launcher(server, folder, name) for name in ("develop", "staging")]
             for case in CASES:
                 print(f"-- {case.__name__.replace('_', ' ')}", flush=True)
                 case(server, *launchers)
         finally:
-            if "--keep" not in sys.argv:
+            if server and "--keep" not in sys.argv:
                 server.clean()
     report.finish()
 
