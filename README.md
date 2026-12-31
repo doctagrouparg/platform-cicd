@@ -9,8 +9,9 @@ GitHub Actions workflows shared by every project. They are fixed here once, and 
 | [`ci.yml`](#check-each-pull-request) | Checks each pull request | GitHub, on its own |
 | [`deploy.yml`](#deploy) | Checks, builds, publishes and deploys an environment | A person |
 | [`rollback.yml`](#go-back) | Goes back to a version that already ran there | A person |
+| [`publish.yml`](#publish-a-library) | Checks a version of a library and leaves it on npm, waiting for a person | Its tag |
 
-A `deployable` repository has the three files. A `library` or a `prototype` only has `ci.yml`. Coming from [3.1.0](#coming-from-310) or from [an older one](#coming-from-an-older-one)? See what changes. From 4.0.0, only the version.
+A `deployable` repository has the first three files. A `library` has `ci.yml` and, if it goes to npm, `publish.yml`. A `prototype` only has `ci.yml`. Coming from [3.1.0](#coming-from-310) or from [an older one](#coming-from-an-older-one)? See what changes. From 4.0.0 or 4.1.0, only the version.
 
 ## Check each pull request
 
@@ -32,7 +33,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v4.1.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v4.2.0
     with:
       repo-type: deployable
 ```
@@ -83,7 +84,7 @@ In each version, it packs the library with `pnpm pack` and fails, saying which f
 
 With `devEngines.runtime` in `package.json`, pnpm runs every script with that version of Node.js. Here it is ignored, so that each version is really tried. But a script that chooses its own version, like `pnpm dlx node@runtime:24`, still uses that one.
 
-It publishes nothing.
+It publishes nothing: [`publish.yml`](#publish-a-library) does.
 
 ### Which branches each one accepts
 
@@ -148,7 +149,7 @@ concurrency:
 
 jobs:
   deploy:
-    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v4.1.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v4.2.0
     with:
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
@@ -252,7 +253,7 @@ concurrency:
 
 jobs:
   rollback:
-    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v4.1.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v4.2.0
     with:
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
@@ -269,6 +270,71 @@ If GitHub does not work, a person does the same in Dokploy. In the variables of 
 It does not build anything and does not run the migrations: the database never goes back. Each migration has to work with the previous version of the code too.
 
 **Never revert the merge in `master`.** Git takes those changes as already merged, and the next version would lose them without warning. The correction comes later, as a hotfix, and a normal deployment replaces the version.
+
+## Publish a library
+
+Create `.github/workflows/publish.yml`:
+
+```yaml
+name: Publish
+
+on:
+  push:
+    tags: ["v*"]
+  # By hand, it does everything but upload it.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # So that npm knows which workflow this is. It replaces the token.
+  id-token: write
+
+jobs:
+  publish:
+    uses: doctagrouparg/platform-cicd/.github/workflows/publish.yml@v4.2.0
+    with:
+      node-versions: '["24", "26"]'
+      package-files: |
+        dist/**/*.js
+        dist/**/*.d.ts
+      dry-run: ${{ github.event_name != 'push' }}
+```
+
+`node-versions` and `package-files` are the same as in [`ci.yml`](#test-a-library).
+
+To publish a version: change `version` in `package.json`, take it to `master`, and put the tag `vX.Y.Z` there. What it does, in order. If something fails, the next steps do not run, and nothing is uploaded:
+
+1. Checks that the tag is on `master` and says the same version as `package.json`, and that npm does not have that version yet.
+2. Runs the same checks as a pull request, on that exact code, in each version of Node.js.
+3. Builds the package, runs `prepublishOnly` if the project has it, and [checks it](#test-a-library) again: this one is the one that is published.
+4. Leaves it on npm, **waiting**. Nobody can install it yet.
+
+Then a person approves it, with their second factor: in npm, in **Staged Packages**, or with the command that the page of the run says. They can also reject it.
+
+**To try it without publishing**, launch it by hand: **Actions → Publish → Run workflow**. It works from any branch, and the page of the run lists the files that the package would have. What would stop the real one, like a version that is already on npm, is only a warning.
+
+| Input | Values | Default |
+| --- | --- | --- |
+| `node-versions` | The versions of Node.js to test it in | Required |
+| `package-files` | The files that its package can have | Required |
+| `working-directory` | Folder that contains `package.json` | `.` |
+| `build` | Also run `pnpm run build` | `true` |
+| `dry-run` | Do everything but upload it | `false` |
+
+### Before the first time
+
+There is no token of npm, in GitHub or anywhere else: npm trusts one workflow of one repository. It only does it for a package that already exists, so:
+
+1. A person publishes the first version from a computer. Never an empty one, to keep the name.
+2. In npm, in the settings of the package, **Trusted publisher → GitHub Actions**: the owner, the repository, and `publish.yml`. It is the file of **the project**, not the one of this repository. Do not allow `npm publish` nor `npm dist-tag`: leaving a version waiting is always allowed.
+3. In the same page, in **Publishing access**, require the second factor and do not allow tokens.
+4. Launch it by hand. If npm does not trust it yet, the step *Leave it waiting on npm* says `requires you to be logged in`.
+
+The package has to be public. If the repository is too, `package.json` needs its `repository`, and npm shows from which commit each version came. A private repository does not get that certificate.
+
+**If a version has a mistake**, publish the next one. Neither the tag nor the version are used again, not even if the person rejected it.
+
+**What can publish.** Only the last job, which runs nothing of the project: it gets the package already made. So a dependency that somebody changed cannot use that permission.
 
 ## The record
 
@@ -409,11 +475,11 @@ And in a `deployable` repository:
 ## Change a workflow
 
 1. Create a `feature/…` or `bugfix/…` branch from `develop` and open a pull request.
-2. `Test` lints the workflows, runs the cases in `tests/` and runs the CI on `tests/example` and on `tests/library`.
+2. `Test` lints the workflows, runs the cases in `tests/`, runs the CI on `tests/example` and on `tests/library`, and tries to publish the second one, without uploading it.
 3. If the version changes, also change it in the examples of this file.
 4. Open a pull request from `develop` to `master`.
-5. Tag the version on `master`: `v4.1.1` for a fix, `v4.2.0` for an addition and `v5.0.0` when projects have to change something. A tag is never moved.
+5. Tag the version on `master`: `v4.2.1` for a fix, `v4.3.0` for an addition and `v5.0.0` when projects have to change something. A tag is never moved.
 
 The logic is in `scripts/`, which runs on GitHub. It is plain Python, without dependencies. Nothing of this repository is installed on a server.
 
-To run the cases locally, with Docker and Node.js 24 or later: `for test in pr_rules plan base_images workflows package secret_scan dokploy_api deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a server with Dokploy in containers. When a new version of Dokploy comes out, change it there and run it before updating any server.
+To run the cases locally, with Docker and Node.js 24 or later: `for test in pr_rules plan base_images workflows package publish secret_scan dokploy_api deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a server with Dokploy in containers. When a new version of Dokploy comes out, change it there and run it before updating any server.

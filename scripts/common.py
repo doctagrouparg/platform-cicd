@@ -18,10 +18,15 @@ def run(main):
     try:
         main()
     except Rejected as reason:
-        # Encoded, so that a branch or a title cannot add workflow commands of its own.
-        text = str(reason).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
-        print(f"::error::{text}")
+        annotate("error", reason)
         sys.exit(1)
+
+
+def annotate(level, text):
+    """Shows a text on the page of the run, as an error or as a warning."""
+    # Encoded, so that a branch or a title cannot add workflow commands of its own.
+    text = str(text).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    print(f"::{level}::{text}")
 
 
 def setting(name, default=""):
