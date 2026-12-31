@@ -1,47 +1,49 @@
-# An environment for the tests, with the services of two repositories: shop-api and shop-web.
+# An environment for the tests, with the services of two repositories: shop-api, which has migrations, and shop-web.
+# Without a variable, the image would not change and nobody would notice.
+x-needs: "${COMPOSE_PROFILES?} ${SHOP_API_IMAGE?} ${SHOP_API_MIGRATE_IMAGE?} ${SHOP_WEB_IMAGE?}"
+
 x-service: &service
   restart: unless-stopped
-  env_file: .env
+  environment:
+    PASSWORD: ${PASSWORD}
   volumes:
     - data:/data
   healthcheck:
     test: [CMD, wget, -q, -O, /dev/null, "http://127.0.0.1:3000/ready"]
     interval: 1s
     timeout: 2s
-    retries: 12
+    retries: 8
 
 services:
   api:
     <<: *service
     image: ${SHOP_API_IMAGE:-not-deployed}
+    profiles: [SHOP_API]
     depends_on: [database]
 
   worker:
     <<: *service
     image: ${SHOP_API_IMAGE:-not-deployed}
     command: worker
+    profiles: [SHOP_API]
 
   migrate:
-    image: ${SHOP_API_IMAGE:-not-deployed}
-    command: migrate
+    # busybox:1.37
+    image: ${SHOP_API_MIGRATE_IMAGE:-busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028}
+    entrypoint: [sh, -c, "${SHOP_API_MIGRATE_IMAGE:+exec timeout 20 /app.sh migrate}"]
     profiles: [migrate]
-    env_file: .env
+    environment:
+      PASSWORD: ${PASSWORD}
     volumes:
       - data:/data
-    depends_on: [database]
-
-  # It is only started by hand.
-  console:
-    <<: *service
-    image: ${SHOP_API_IMAGE:-not-deployed}
-    profiles: [tools]
+    depends_on:
+      database:
+        condition: service_healthy
 
   web:
     <<: *service
     image: ${SHOP_WEB_IMAGE:-not-deployed}
-
-  unchecked:
-    image: ${SHOP_UNCHECKED_IMAGE:-not-deployed}
+    profiles: [SHOP_WEB]
 
   # Stands in for a database: nobody deploys it, but the others need it.
   database:

@@ -27,9 +27,11 @@ def main():
 
     github = GitHub()
     if found.get("previous-digest"):
-        previous = {"tag": f"{environment}-{found['previous']}", "digest": found["previous-digest"]}
+        # A person may have written that image by hand, and then its tag is not known.
+        previous = {"tag": f"{environment}-{found['previous']}" if found.get("previous") else "",
+                    "digest": found["previous-digest"]}
     else:
-        # The server did not get to say what it had: it is what was recorded last.
+        # It did not get to know what was running: it is what was recorded last.
         last = next(github.records(environment), {})
         previous = {"tag": last.get("tag", ""), "digest": last.get("digest", "")}
     version, commit, digest = (found.get(name, "") for name in ("version", "commit", "digest"))
