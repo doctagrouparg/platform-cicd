@@ -17,6 +17,14 @@ on:
         description: "Also run pnpm run build."
         type: boolean
         default: true
+      node-versions:
+        description: "Only for a library: the versions of Node.js to test it in, as a JSON list. For example, [\"24\", \"26\"]."
+        type: string
+        default: ""
+      package-files:
+        description: "Only with node-versions: the files that its package can have, one per line. It takes * and **."
+        type: string
+        default: ""
       ref:
         description: "Commit to check. Only deploy.yml uses it: a pull request checks its own code."
         type: string
@@ -64,14 +72,99 @@ jobs:
           CODE: code
         run: python3 platform-cicd/scripts/pr_rules.py
 
+  # It has no name of its own: when it is skipped, GitHub would show it with the expression, without the version.
+  node:
+    if: inputs.node-versions != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      # Each version says what happens in it, also when another one already failed.
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(inputs.node-versions) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Install pnpm, using the version in packageManager
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: ${{ inputs.working-directory }}/package.json
+
+      - name: Install this version of Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.version }}
+          cache: pnpm
+          cache-dependency-path: ${{ inputs.working-directory }}/pnpm-lock.yaml
+
+      - name: Install dependencies without running their scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Run the scripts of the project with this version too
+        # With devEngines.runtime, pnpm installs the Node.js that it says and runs the scripts with that one.
+        # Every version would be green, and only one of them would have been tried.
+        run: |
+          rm -f node_modules/.bin/node
+          installed="$(node --version)"
+          used="$(pnpm exec node --version)"
+          if [ "$used" != "$installed" ]; then
+            echo "::error::pnpm runs the scripts with Node.js $used, and not with $installed."
+            exit 1
+          fi
+
+      - name: Test
+        run: pnpm run test
+
+      - name: Build
+        if: inputs.build
+        run: pnpm run build
+
+      - name: Pack it, as it would be published
+        if: inputs.package-files != ''
+        run: pnpm pack --pack-destination "$RUNNER_TEMP/package"
+
+      - name: Check out the scripts, in the same version as this workflow
+        if: inputs.package-files != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Check what the package has, and that it loads in an empty project
+        if: inputs.package-files != ''
+        env:
+          PACKAGE_FILES: ${{ inputs.package-files }}
+        run: python3 "$GITHUB_WORKSPACE/platform-cicd/scripts/package.py" "$RUNNER_TEMP/package"
+
+  # The rules of the branches look for this name, so it also answers for every version of Node.js.
   quality:
     name: Quality
+    needs: node
+    # Without versions, "node" is skipped and this one runs as always. With them, it runs even if they were cancelled:
+    # GitHub takes a skipped check as a good one.
+    if: ${{ !cancelled() || inputs.node-versions != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
     steps:
+      - name: Look at the result in each version of Node.js
+        if: (inputs.node-versions != '' || inputs.package-files != '') && needs.node.result != 'success'
+        working-directory: .
+        run: |
+          echo "::error::It did not pass in every version of Node.js, or package-files came without node-versions."
+          exit 1
+
       - name: Check out the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -100,6 +193,8 @@ jobs:
         run: pnpm run typecheck
 
       - name: Test
+        # With versions, each one of them already did.
+        if: inputs.node-versions == ''
         run: pnpm run test
 
       - name: Build

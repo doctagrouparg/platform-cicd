@@ -10,7 +10,7 @@ GitHub Actions workflows shared by every project. They are fixed here once, and 
 | [`deploy.yml`](#deploy) | Checks, builds, publishes and deploys an environment | A person |
 | [`rollback.yml`](#go-back) | Goes back to a version that already ran there | A person |
 
-A `deployable` repository has the three files. A `library` or a `prototype` only has `ci.yml`. Coming from [3.1.0](#coming-from-310) or from [an older one](#coming-from-an-older-one)? See what changes.
+A `deployable` repository has the three files. A `library` or a `prototype` only has `ci.yml`. Coming from [3.1.0](#coming-from-310) or from [an older one](#coming-from-an-older-one)? See what changes. From 4.0.0, only the version.
 
 ## Check each pull request
 
@@ -32,7 +32,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v4.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v4.1.0
     with:
       repo-type: deployable
 ```
@@ -44,6 +44,8 @@ jobs:
 | `repo-type` | `deployable`, `library` or `prototype` | `deployable` |
 | `working-directory` | Folder that contains `package.json` | `.` |
 | `build` | Also run `pnpm run build` | `true` |
+| `node-versions` | Only for [a library](#test-a-library): the versions of Node.js to test it in | — |
+| `package-files` | Only with `node-versions`: the files that its package can have | — |
 
 | Check | What it does |
 | --- | --- |
@@ -56,6 +58,32 @@ The project needs:
 
 - `pnpm-lock.yaml` committed.
 - In `package.json`: `packageManager` with the exact pnpm version, `engines.node`, and the `lint`, `typecheck`, `test` and `build` scripts. If one is missing, the check fails.
+
+### Test a library
+
+Whoever uses a library chooses the version of Node.js, and gets what is in the package, not what is in the repository. With these two inputs, `ci.yml` checks both things before anything is published:
+
+```yaml
+    with:
+      repo-type: library
+      node-versions: '["24", "26"]'
+      package-files: |
+        dist/**/*.js
+        dist/**/*.d.ts
+```
+
+- **`node-versions`** is a list in JSON, always with quotes: without them, `24.10` would be `24.1`. Each version has a check of its own, like `ci / node (24)`, which runs `test` and `build`. `ci / Quality` does the rest, and is red if one of them is: **the rules of the branches do not change**.
+- **`package-files`** has one line for each file, or group of files, that the package can have. `*` is any name and `**` any folder. Without it, the package is not checked.
+
+In each version, it packs the library with `pnpm pack` and fails, saying which file or module it is, when:
+
+- The package has a file that is not in the list, like a test or a `.env`. What starts with a dot is only allowed if it is written whole. `package.json`, the README and the license are always allowed, because npm always adds them.
+- A line of the list has no file, or one that `package.json` names is missing: in `exports`, `main`, `module`, `types`, `typings` or `bin`.
+- It cannot be installed in an empty project, without running scripts of any dependency, or one of its modules does not load there with `import` and with `require`. For a library that only has ES modules, write `default` in `exports`, and not `import`.
+
+With `devEngines.runtime` in `package.json`, pnpm runs every script with that version of Node.js. Here it is ignored, so that each version is really tried. But a script that chooses its own version, like `pnpm dlx node@runtime:24`, still uses that one.
+
+It publishes nothing.
 
 ### Which branches each one accepts
 
@@ -79,6 +107,8 @@ In the ruleset of each branch, enable **Require status checks to pass** and add,
 - `ci / Quality`
 - `ci / Secrets`
 - `ci / Dependencies`
+
+Do not add `ci / node (…)`, the ones of [a library](#test-a-library): their names change with the versions, and `ci / Quality` already answers for them.
 
 In the one of `release/*`, also enable **Do not require status checks on creation**: a branch that was just created has none.
 
@@ -118,7 +148,7 @@ concurrency:
 
 jobs:
   deploy:
-    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v4.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v4.1.0
     with:
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
@@ -222,7 +252,7 @@ concurrency:
 
 jobs:
   rollback:
-    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v4.0.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v4.1.0
     with:
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
@@ -379,11 +409,11 @@ And in a `deployable` repository:
 ## Change a workflow
 
 1. Create a `feature/…` or `bugfix/…` branch from `develop` and open a pull request.
-2. `Test` lints the workflows, runs the cases in `tests/` and runs the CI on `tests/example`.
+2. `Test` lints the workflows, runs the cases in `tests/` and runs the CI on `tests/example` and on `tests/library`.
 3. If the version changes, also change it in the examples of this file.
 4. Open a pull request from `develop` to `master`.
-5. Tag the version on `master`: `v4.0.1` for a fix, `v4.1.0` for an addition and `v5.0.0` when projects have to change something. A tag is never moved.
+5. Tag the version on `master`: `v4.1.1` for a fix, `v4.2.0` for an addition and `v5.0.0` when projects have to change something. A tag is never moved.
 
 The logic is in `scripts/`, which runs on GitHub. It is plain Python, without dependencies. Nothing of this repository is installed on a server.
 
-To run the cases locally, with Docker: `for test in pr_rules plan base_images workflows secret_scan dokploy_api deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a server with Dokploy in containers. When a new version of Dokploy comes out, change it there and run it before updating any server.
+To run the cases locally, with Docker and Node.js 24 or later: `for test in pr_rules plan base_images workflows package secret_scan dokploy_api deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a server with Dokploy in containers. When a new version of Dokploy comes out, change it there and run it before updating any server.
