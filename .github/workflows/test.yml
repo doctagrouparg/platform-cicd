@@ -51,6 +51,14 @@ jobs:
       - name: Test what the workflows give to the scripts, and the examples of the README
         run: python3 tests/workflows.py
 
+      - name: Install Node.js, to load the packages
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Test the check of a package
+        run: python3 tests/package.py
+
       - name: Test the secret scan
         run: python3 tests/secret_scan.py
 
@@ -66,3 +74,14 @@ jobs:
     with:
       repo-type: library
       working-directory: tests/example
+
+  library:
+    name: Library
+    uses: ./.github/workflows/ci.yml
+    with:
+      repo-type: library
+      working-directory: tests/library
+      node-versions: '["24", "26"]'
+      package-files: |
+        dist/**/*.js
+        dist/**/*.d.ts
