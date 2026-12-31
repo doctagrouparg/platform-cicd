@@ -6,10 +6,6 @@ name: Shared deploy
 on:
   workflow_call:
     inputs:
-      project:
-        description: "The name of the project: the one of its folder in /opt, on the server."
-        type: string
-        required: true
       environment:
         description: "develop, staging or production. It is launched from its branch: develop, staging or master."
         type: string
@@ -36,14 +32,10 @@ on:
         default: false
     # They live in each GitHub environment. The caller passes them by name: if one is missing, plan.py says which.
     secrets:
-      VPS_HOST:
-        description: "Address of the server."
-      VPS_USER:
-        description: "User that receives the deployments."
-      VPS_SSH_KEY:
-        description: "Private key of that user. Each environment has its own."
-      VPS_KNOWN_HOSTS:
-        description: "Identity of the server, as a line of known_hosts."
+      DOKPLOY_URL:
+        description: "Address of Dokploy, like https://dokploy.example.com."
+      DOKPLOY_API_KEY:
+        description: "Key of its API. Each environment has its own, and it only reaches that one."
 
 permissions: {}
 
@@ -87,7 +79,6 @@ jobs:
         id: plan
         # What a person writes comes in as variables, never pasted into the script.
         env:
-          PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
           VERSION: ${{ inputs.version }}
           PUBLISH_ONLY: ${{ inputs.publish-only }}
@@ -102,10 +93,10 @@ jobs:
           CODE: code
           GITHUB_TOKEN: ${{ github.token }}
           # Only whether each one has a value.
-          VPS_HOST: ${{ secrets.VPS_HOST != '' }}
-          VPS_USER: ${{ secrets.VPS_USER != '' }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY != '' }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS != '' }}
+          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL != '' }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY != '' }}
+          DOKPLOY_ENVIRONMENT_ID: ${{ vars.DOKPLOY_ENVIRONMENT_ID != '' }}
+          DOKPLOY_COMPOSE_ID: ${{ vars.DOKPLOY_COMPOSE_ID != '' }}
         run: python3 platform-cicd/scripts/plan.py
 
   checks:
@@ -178,9 +169,9 @@ jobs:
     needs: [plan, build]
     if: ${{ !inputs.publish-only }}
     runs-on: ubuntu-24.04
-    # The server waits for its turn, downloads, migrates and waits for the health check.
-    timeout-minutes: 90
-    # The only job with the key of the server, and it does not have the code of the project.
+    # The most that dokploy.py waits: its turn, the migrations, the new version, and going back to the previous one.
+    timeout-minutes: 165
+    # The only job with the key of Dokploy, and it does not have the code of the project.
     permissions:
       contents: read
     environment:
@@ -198,11 +189,14 @@ jobs:
           path: platform-cicd
           persist-credentials: false
 
-      - name: Send the order to the server
+      - name: Deploy it with Dokploy
         id: deploy
         env:
-          PROJECT: ${{ inputs.project }}
           ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          TREE: ${{ needs.plan.outputs.tree }}
+          EXECUTION: ${{ needs.build.outputs.execution }}
           IMAGE_DIGEST: ${{ needs.build.outputs.digest }}
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
@@ -210,12 +204,14 @@ jobs:
           OWNER: ${{ github.repository_owner }}
           DEPLOYERS: ${{ vars.PRODUCTION_DEPLOYERS }}
           REPO: ${{ github.repository }}
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_PORT: ${{ vars.VPS_PORT }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-        run: python3 platform-cicd/scripts/server.py deploy
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
+          DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
+          DOKPLOY_ENVIRONMENT_ID: ${{ vars.DOKPLOY_ENVIRONMENT_ID }}
+          DOKPLOY_COMPOSE_ID: ${{ vars.DOKPLOY_COMPOSE_ID }}
+        # With exec, a cancellation reaches the script, and it goes back to the previous version.
+        run: exec python3 platform-cicd/scripts/dokploy.py deploy
 
   record:
     name: Record

@@ -18,7 +18,7 @@ jobs:
   workflows:
     name: Workflows
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - name: Check out the code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +54,10 @@ jobs:
       - name: Test the secret scan
         run: python3 tests/secret_scan.py
 
-      - name: Test the deployments, on a whole server inside a container
+      - name: Test the orders to Dokploy, and what it does when it fails
+        run: python3 tests/dokploy_api.py
+
+      - name: Test the deployments, on a server with Dokploy inside a container
         run: python3 tests/deployments.py
 
   ci:

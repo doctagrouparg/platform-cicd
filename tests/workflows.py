@@ -15,10 +15,12 @@ from helpers import ROOT, Report
 ACTIONLINT = "docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
 FOLDER = ROOT / ".github" / "workflows"
 # GitHub always gives the first ones, and only the tests change the others.
-NOT_GIVEN = {"GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "GITHUB_API_URL", "GITHUB_SERVER_URL", "REGISTRY", "RETRY_SECONDS"}
+NOT_GIVEN = {"GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "GITHUB_API_URL", "GITHUB_SERVER_URL", "REGISTRY", "RETRY_SECONDS",
+             "MINUTE"}
 # The same script serves two workflows, and each one uses a part.
 OTHER_PART = {
-    ("deploy.yml", "server"): {"VERSION", "REASON"}, ("rollback.yml", "server"): {"IMAGE_DIGEST"},
+    ("deploy.yml", "dokploy"): {"REASON"},
+    ("rollback.yml", "dokploy"): {"COMMIT", "TREE", "EXECUTION", "IMAGE_DIGEST"},
     ("deploy.yml", "record"): {"REASON", "PLATFORM"}, ("rollback.yml", "record"): {"PLATFORM"},
 }
 # Who can deploy depends on these. With github.actor, anyone could run again what someone else launched.
@@ -40,7 +42,7 @@ def read_in(node):
         name = getattr(getattr(call, "func", None), "id", None) or getattr(getattr(call, "func", None), "attr", None)
         if isinstance(call, ast.Call) and name in ("setting", "get") and isinstance(call.args[0], ast.Constant):
             found |= {call.args[0].value} & {str(call.args[0].value).upper()}
-        if isinstance(call, ast.Assign) and call.targets[0].__dict__.get("id") == "SECRETS":
+        if isinstance(call, ast.Assign) and call.targets[0].__dict__.get("id") in ("SECRETS", "VARIABLES"):
             found |= {item.value for item in call.value.elts}
     return found
 
@@ -114,7 +116,7 @@ with tempfile.TemporaryDirectory() as temporary:
         report.check(f"{name} gives the permissions that the shared workflow asks for",
                      permissions(text) == permissions(shared), permissions(text), permissions(shared))
         report.check(f"{name} passes every secret", re.findall(r"^ +(\w+): \$\{\{ secrets\.\1 }}$", text, re.MULTILINE)
-                     == re.findall(r"^ {6}(VPS_\w+):$", shared, re.MULTILINE), text)
+                     == re.findall(r"^ {6}(DOKPLOY_\w+):$", shared, re.MULTILINE), text)
         text, count = re.subn(r"uses: \S+/platform-cicd/(\S+)@\S+", r"uses: ./\1", text)
         report.check(f"{name} calls the shared workflow with its name", count == 1 and f"workflows/{name}" in text,
                      text)

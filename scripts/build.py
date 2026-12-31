@@ -9,7 +9,7 @@ import tempfile
 import dockerfile
 from common import Rejected, execution, image_name, image_tag, output, run, setting, summary
 
-# The server reads these to know where an image can run, and which version it is.
+# To know where an image came from, whoever finds it.
 LABEL = "io.github.doctagrouparg.platform-cicd"
 
 

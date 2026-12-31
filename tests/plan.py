@@ -9,7 +9,8 @@ from helpers import OWNER, PLATFORM, ROOT, FakeGitHub, Origin, Report, rejected,
 
 report = Report()
 BRANCH = {"develop": "develop", "staging": "staging", "production": "master"}
-SECRETS = {name: "true" for name in ("VPS_HOST", "VPS_USER", "VPS_SSH_KEY", "VPS_KNOWN_HOSTS")}
+SECRETS = {name: "true" for name in (
+    "DOKPLOY_URL", "DOKPLOY_API_KEY", "DOKPLOY_ENVIRONMENT_ID", "DOKPLOY_COMPOSE_ID")}
 SHARED = f"{PLATFORM}/.github/workflows/deploy.yml@v2.0.0"
 
 
@@ -25,7 +26,7 @@ class Project:
         outputs = self.folder / f"outputs{self.number}"
         env = {
             **self.github.env, **SECRETS, "CODE": str(code), "GITHUB_OUTPUT": str(outputs),
-            "PROJECT": "shop", "ENVIRONMENT": environment, "VERSION": version, "EVENT": "workflow_dispatch",
+            "ENVIRONMENT": environment, "VERSION": version, "EVENT": "workflow_dispatch",
             "REF": f"refs/heads/{BRANCH.get(environment, 'develop')}", "ACTOR": OWNER, "OWNER": OWNER, "DEPLOYERS": "",
             "COMMIT": self.origin.head(BRANCH.get(environment, "develop")), "PUBLISH_ONLY": "false", **changes,
         }
@@ -122,10 +123,8 @@ def who_and_what(folder):
     rejects("the owner, if the list leaves them out", project.plan(*production, DEPLOYERS="other"), "is not allowed")
     accepts("another person in staging", project.plan("staging", ACTOR="other"))
 
-    for name in ("", "Shop", "shop api", "../shop", "-shop", "shop;id", "shop/staging", "shop\n::warning::x"):
-        rejects(f"the project {name!r}", project.plan("develop", PROJECT=name), "is not the name of a project")
-    rejects("an environment without its secrets", project.plan("develop", VPS_HOST="false", VPS_SSH_KEY="false"),
-            "The develop environment does not have VPS_HOST, VPS_SSH_KEY.")
+    rejects("an environment without its secrets", project.plan("develop", DOKPLOY_URL="false", DOKPLOY_COMPOSE_ID=""),
+            "The develop environment does not have DOKPLOY_URL, DOKPLOY_COMPOSE_ID.")
     accepts("only publishing, without secrets",
             project.plan("develop", PUBLISH_ONLY="true", **{name: "false" for name in SECRETS}))
 
@@ -407,6 +406,10 @@ def what_is_recorded(folder):
                  and data["previous"] == {"tag": "staging-1.5.0-abcdef0-152.2", "digest": f"sha256:{152:064x}"}
                  and data["reason"].startswith("Orders") and data["by"] == "other" and data["attempt"] == "2",
                  result.stdout, result.stderr, data)
+    target.pop("previous")
+    project.record("staging", {"rollback": {"result": "success", "outputs": target}}, "1.4.0", "rollback")
+    report.check("records that the previous image was one that a person wrote by hand",
+                 last()["payload"]["previous"] == {"tag": "", "digest": f"sha256:{152:064x}"}, last())
     page = (project.folder / "summary.md").read_text()
     report.check("what a person wrote does not change the page of the run",
                  r"Orders \| fail &lt;b&gt;since&lt;/b&gt; \`1.5.0\` ::error::x" in page, page[-900:])
