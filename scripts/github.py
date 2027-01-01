@@ -60,10 +60,12 @@ class GitHub:
         self.call("POST", f"deployments/{created['id']}/statuses",
                   {"state": state, "description": description[:140], "log_url": log_url})
 
-    def records(self, environment, action=None):
+    def records(self, environment, action=None, folder=""):
         """The successful records of an environment, from the newest to the oldest.
 
-        A job that uses an environment can leave a record of its own, with an empty payload: it does not count.
+        A repository can have an image and programs for Workers, and each one is deployed on its own: folder says
+        which one. A job that uses an environment can leave a record of its own, with an empty payload: it does not
+        count.
         """
         page = 1
         while True:
@@ -77,7 +79,8 @@ class GitHub:
                     except ValueError:
                         continue
                 if (isinstance(data, dict) and data.get("schema") == SCHEMA and data.get("result") == "success"
-                        and data.get("environment") == environment and action in (None, data.get("action"))):
+                        and data.get("environment") == environment and action in (None, data.get("action"))
+                        and (data.get("folder") or "") == folder):
                     yield {**data, "created_at": item["created_at"]}
             if len(found) < 100:
                 return
@@ -97,7 +100,8 @@ class GitHub:
         if run is None:
             created = datetime.datetime.strptime(record["created_at"], "%Y-%m-%dT%H:%M:%S%z")
             return datetime.datetime.now(datetime.timezone.utc) - created > RUN_LIFETIME
-        shared = f"{setting('PLATFORM')}/.github/workflows/deploy.yml@".lower()
+        workflow = "deploy-worker.yml" if record.get("folder") else "deploy.yml"
+        shared = f"{setting('PLATFORM')}/.github/workflows/{workflow}@".lower()
         return (run["event"] == "workflow_dispatch" and run["conclusion"] == "success"
                 and run["head_branch"] == BRANCHES[record["environment"]] and run["head_sha"] == record.get("commit")
                 and any(used["path"].lower().startswith(shared) for used in run.get("referenced_workflows") or []))

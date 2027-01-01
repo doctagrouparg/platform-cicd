@@ -420,6 +420,32 @@ def what_is_recorded(folder):
                  and result.returncode == 0, result.stdout, result.stderr)
 
 
+def a_worker(folder):
+    """A program for Cloudflare Workers, in the same repository as an image: each one is validated on its own."""
+    project = published(folder)
+    origin, github = project.origin, project.github
+    worker = {"FOLDER": "./worker/", "CLOUDFLARE_ACCOUNT_ID": "true", "CLOUDFLARE_API_TOKEN": "true",
+              **{name: "" for name in SECRETS}}
+    accepts("develop, without anything of Dokploy", project.plan("develop", **worker), "", origin.head("develop"))
+    rejects("a Worker without its key", project.plan("develop", **{**worker, "CLOUDFLARE_API_TOKEN": "false"}),
+            "The develop environment does not have CLOUDFLARE_API_TOKEN.")
+    rejects("a Worker, when only the image was deployed to staging", project.plan("production", "v1.4.0", **worker),
+            "The content of v1.4.0 was never deployed successfully to Staging")
+    record = {**github.deployments[-1]["payload"], "folder": "worker", "worker": "shop-images-staging", "run": "900"}
+    github.runs["900/attempts/1"] = github.runs["151/attempts/1"]
+    github.add("staging", record)
+    rejects("a Worker whose record comes from the deployment of an image", project.plan("production", "v1.4.0", **worker),
+            "was never deployed successfully to Staging")
+    github.runs["900/attempts/1"] = {**github.runs["151/attempts/1"], "referenced_workflows": [
+        {"path": SHARED.replace("deploy.yml", "deploy-worker.yml")}]}
+    accepts("a Worker that was deployed to staging", project.plan("production", "v1.4.0", **worker), "1.4.0")
+    rejects("another Worker of the same repository", project.plan("production", "v1.4.0", **{**worker, "FOLDER": "other"}),
+            "was never deployed successfully to Staging")
+    github.deployments[:1] = []
+    rejects("the image, when only the Worker was deployed to staging", project.plan("production", "v1.4.0"),
+            "was never deployed successfully to Staging")
+
+
 def what_the_next_jobs_get(folder):
     folder.mkdir()
     code = "import sys, common; common.output('name', sys.argv[1])"
@@ -436,7 +462,7 @@ def what_the_next_jobs_get(folder):
 with tempfile.TemporaryDirectory() as temporary:
     for case in (who_and_what, a_version, corrections_while_validating, a_hotfix, a_hotfix_while_validating,
                  a_hotfix_with_conflicts, what_cannot_hide_under_a_hotfix, the_version_in_staging, false_records,
-                 what_is_recorded, what_the_next_jobs_get):
+                 what_is_recorded, a_worker, what_the_next_jobs_get):
         print(f"-- {case.__name__.replace('_', ' ')}")
         case(pathlib.Path(temporary).resolve() / case.__name__)
 report.finish()

@@ -38,9 +38,11 @@ def output(name, value):
     """Leaves a value for the next jobs.
 
     Only numbers and hashes go through here. GitHub drops, without failing, any output that contains
-    the value of a secret, and a user called "staging" would be enough to lose the tag of the image.
+    the value of a secret, and a user called "staging" would be enough to lose the tag of the image. The name of
+    a Worker can also go: the secrets that its workflow has are longer, or have a dot.
     """
-    if not re.fullmatch(r"[0-9a-f.-]*|sha256:[0-9a-f]{64}", str(value)):
+    allowed = r"[a-z0-9_][a-z0-9_-]*" if name == "worker" else r"[0-9a-f.-]*|sha256:[0-9a-f]{64}"
+    if not re.fullmatch(allowed, str(value)):
         raise ValueError(f"The output {name} is not a number or a hash.")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as file:
         file.write(f"{name}={value}\n")
@@ -65,6 +67,11 @@ def cell(text):
 
 
 # Names. Every job works them out from the same data, instead of passing them to the next one.
+
+def worker_folder():
+    """Where the program for Cloudflare Workers is, always written in the same way. Without one, it is an image."""
+    return os.path.normpath(setting("FOLDER")) if setting("FOLDER") else ""
+
 
 def service_name(repository):
     return repository.split("/")[-1].lower()

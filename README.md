@@ -9,9 +9,11 @@ GitHub Actions workflows shared by every project. They are fixed here once, and 
 | [`ci.yml`](#check-each-pull-request) | Checks each pull request | GitHub, on its own |
 | [`deploy.yml`](#deploy) | Checks, builds, publishes and deploys an environment | A person |
 | [`rollback.yml`](#go-back) | Goes back to a version that already ran there | A person |
+| [`deploy-worker.yml`](#deploy-a-cloudflare-worker) | The same as `deploy.yml`, for a program of Cloudflare Workers | A person |
+| [`rollback-worker.yml`](#go-back-to-a-version-of-a-worker) | Goes back to a version of that program that already ran there | A person |
 | [`publish.yml`](#publish-a-library) | Checks a version of a library and leaves it on npm, waiting for a person | Its tag |
 
-A `deployable` repository has the first three files. A `library` has `ci.yml` and, if it goes to npm, `publish.yml`. A `prototype` only has `ci.yml`. Coming from [3.1.0](#coming-from-310) or from [an older one](#coming-from-an-older-one)? See what changes. From 4.0.0 or 4.1.0, only the version.
+A `deployable` repository has the first three files, and the two of Workers if it has a program there. A `library` has `ci.yml` and, if it goes to npm, `publish.yml`. A `prototype` only has `ci.yml`. Coming from [3.1.0](#coming-from-310) or from [an older one](#coming-from-an-older-one)? See what changes. From 4.0.0 or later, only the version.
 
 ## Check each pull request
 
@@ -33,7 +35,7 @@ concurrency:
 
 jobs:
   ci:
-    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v4.2.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/ci.yml@v4.3.0
     with:
       repo-type: deployable
 ```
@@ -149,7 +151,7 @@ concurrency:
 
 jobs:
   deploy:
-    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v4.2.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/deploy.yml@v4.3.0
     with:
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
@@ -253,7 +255,7 @@ concurrency:
 
 jobs:
   rollback:
-    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v4.2.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/rollback.yml@v4.3.0
     with:
       environment: ${{ inputs.environment }}
       version: ${{ inputs.version }}
@@ -270,6 +272,154 @@ If GitHub does not work, a person does the same in Dokploy. In the variables of 
 It does not build anything and does not run the migrations: the database never goes back. Each migration has to work with the previous version of the code too.
 
 **Never revert the merge in `master`.** Git takes those changes as already merged, and the next version would lose them without warning. The correction comes later, as a hotfix, and a normal deployment replaces the version.
+
+## Deploy a Cloudflare Worker
+
+For a program that runs in [Cloudflare Workers](https://developers.cloudflare.com/workers/), and not on a server. A repository can have both things. Create `.github/workflows/deploy-worker.yml`:
+
+```yaml
+name: Deploy the Worker
+run-name: Deploy the Worker to ${{ inputs.environment }} ${{ inputs.version }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Launch it from its branch (develop, staging or master)
+        type: choice
+        options: [develop, staging, production]
+        required: true
+      version:
+        description: Only for production, the tag to deploy. For example, v1.5.0
+        type: string
+
+permissions:
+  contents: read
+  # To leave the record, and to know what was deployed before.
+  deployments: write
+  actions: read
+
+# The same group as in deploy.yml: they wait for each other.
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  queue: max
+
+jobs:
+  deploy:
+    uses: doctagrouparg/platform-cicd/.github/workflows/deploy-worker.yml@v4.3.0
+    with:
+      environment: ${{ inputs.environment }}
+      version: ${{ inputs.version }}
+      working-directory: worker
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+```
+
+To deploy it in the same launch as the image, put that job in `deploy.yml` instead, with `needs`. Use the same version of this repository in both.
+
+It is launched like [the other one](#deploy), from the same branches, and `production` also needs a content that was deployed well in `staging`. Then:
+
+1. It runs the checks of a pull request, and builds the program without any key. If it does not build, Cloudflare does not even know.
+2. If nothing changed in its folder since the version that is running, it leaves that one. So deploying the rest of the repository does not touch it.
+3. Wrangler deploys it, in the version of the lockfile of the project. All the visits go to the new version at once.
+4. If Wrangler fails when the new version is already there, for example with a route, the previous one is put again, and the run ends in red.
+5. It leaves [the record](#the-record).
+
+It was tested with Wrangler 4.177.0 against an imitation of Cloudflare. Nobody tried it against the real one yet: start with `develop`.
+
+| Input | Values | Default |
+| --- | --- | --- |
+| `environment`, `version`, `build` | The same as in [`deploy.yml`](#deploy) | |
+| `working-directory` | Folder with `package.json` and the configuration of Wrangler. **All the program is inside**: what changes out of it does not count | `.` |
+
+### Configure its environments
+
+In the same [GitHub environments](#configure-each-environment), two secrets:
+
+| Name | What it is |
+| --- | --- |
+| `CLOUDFLARE_ACCOUNT_ID` | The id of the account. `wrangler whoami` says it |
+| `CLOUDFLARE_API_TOKEN` | A token of that environment. See below |
+
+**The token** only has to be *Editor* of that Worker. In one of the older type it is *Workers Scripts: Edit*, which reaches every Worker of the account.
+
+With that it cannot create the Worker. The first time, a person does it from a computer, for example by giving it its first secret: `pnpm exec wrangler secret put <NAME> --env develop`.
+
+**Its domain: all of them in the configuration of Wrangler, or none.** With one there, each deployment leaves the Worker only with those. The ones that somebody added in the panel stop working, with their DNS record, and the log does not say so. In that case the token also needs *Workers Routes: Write* in the zone. In a public repository, or if the domains change without a deployment, a person adds them in the panel: **Settings → Domains & Routes**. Without any in the configuration, no deployment touches them.
+
+What the program needs to know and cannot be in the code, like its own domain, is a secret of the Worker. With `"secrets": { "required": ["<NAME>"] }` in its configuration, it is not deployed if one is missing.
+
+The project needs `wrangler` in its `devDependencies`, and in its configuration an `env` for each environment. Without it, nothing is deployed: the program would go out with what it has for each machine.
+
+**What can use the token.** Wrangler, and the `build.command` of its configuration if it has one. Nothing else of the project runs in that job, and the dependencies are installed without running their scripts.
+
+### Go back to a version of a Worker
+
+Create `.github/workflows/rollback-worker.yml`:
+
+```yaml
+name: Rollback the Worker
+run-name: Go back to ${{ inputs.version }} of the Worker in ${{ inputs.environment }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Launch it from its branch (develop, staging or master)
+        type: choice
+        options: [develop, staging, production]
+        required: true
+      version:
+        description: Which one to go back to. Its version, its commit or its whole tag
+        type: string
+        required: true
+      reason:
+        description: Why. It stays in the record
+        type: string
+        required: true
+      old-secrets:
+        description: Go back also if a secret changed since then. That version has the old one
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  # To leave the record, and to know which Worker it is.
+  deployments: write
+  actions: read
+
+# The same group as in deploy.yml: they wait for each other.
+concurrency:
+  group: deploy-${{ inputs.environment }}
+  queue: max
+
+jobs:
+  rollback:
+    uses: doctagrouparg/platform-cicd/.github/workflows/rollback-worker.yml@v4.3.0
+    with:
+      environment: ${{ inputs.environment }}
+      version: ${{ inputs.version }}
+      reason: ${{ inputs.reason }}
+      working-directory: worker
+      old-secrets: ${{ inputs.old-secrets }}
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+```
+
+It accepts one of the last three versions that ran there, and with any other it says which ones there are, like [the other one](#go-back). It does not build nor install anything, so it also works when the code of the branch is broken. The page of the run says how long it took.
+
+**The secrets go back too.** In Cloudflare, each version has its secrets inside. If one changed since then, it changes nothing and says which one it is:
+
+- If going back with the old one is fine, launch it again with `old-secrets`.
+- If it was changed because somebody else may have it, do not: that key would work again. Deploy the correction.
+
+That is why this does not use `wrangler rollback`: without a person in front of it, it answers on its own that yes.
+
+While a previous version is running, Cloudflare rejects `wrangler secret put` and `wrangler secret delete`. Deploy first, or change the secret in its panel.
+
+If GitHub does not work, a person does the same in the panel of Cloudflare: in the Worker, **Deployments**.
 
 ## Publish a library
 
@@ -291,7 +441,7 @@ permissions:
 
 jobs:
   publish:
-    uses: doctagrouparg/platform-cicd/.github/workflows/publish.yml@v4.2.0
+    uses: doctagrouparg/platform-cicd/.github/workflows/publish.yml@v4.3.0
     with:
       node-versions: '["24", "26"]'
       package-files: |
@@ -344,7 +494,7 @@ Each attempt leaves one, also if it failed. It is in **Deployments**, on the mai
 gh api "repos/<owner>/<repository>/deployments?environment=production" --jq '.[].payload'
 ```
 
-It has the environment, version, commit, content, image, tag, digest, run, result, where it failed, who launched it, what was there before and, in a rollback, the reason. `production` uses it to know what was tested: do not delete the deployments, nor the runs that made them.
+It has the environment, version, commit, content, image, tag, digest, run, result, where it failed, who launched it, what was there before and, in a rollback, the reason. The one of a Worker also has its `folder`, its name, and the `id` of its version in Cloudflare. `production` uses it to know what was tested: do not delete the deployments, nor the runs that made them.
 
 ## Prepare a server
 
@@ -475,11 +625,11 @@ And in a `deployable` repository:
 ## Change a workflow
 
 1. Create a `feature/…` or `bugfix/…` branch from `develop` and open a pull request.
-2. `Test` lints the workflows, runs the cases in `tests/`, runs the CI on `tests/example` and on `tests/library`, and tries to publish the second one, without uploading it.
+2. `Test` lints the workflows, runs the cases in `tests/`, runs the CI on `tests/example` and on `tests/library`, deploys `tests/worker` to an imitation of Cloudflare, and tries to publish the second one, without uploading it.
 3. If the version changes, also change it in the examples of this file.
 4. Open a pull request from `develop` to `master`.
-5. Tag the version on `master`: `v4.2.1` for a fix, `v4.3.0` for an addition and `v5.0.0` when projects have to change something. A tag is never moved.
+5. Tag the version on `master`: `v4.3.1` for a fix, `v4.4.0` for an addition and `v5.0.0` when projects have to change something. A tag is never moved.
 
 The logic is in `scripts/`, which runs on GitHub. It is plain Python, without dependencies. Nothing of this repository is installed on a server.
 
-To run the cases locally, with Docker and Node.js 24 or later: `for test in pr_rules plan base_images workflows package publish secret_scan dokploy_api deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a server with Dokploy in containers. When a new version of Dokploy comes out, change it there and run it before updating any server.
+To run the cases locally, with Docker and Node.js 24 or later: `pnpm install --ignore-scripts` in `tests/worker`, and then `for test in pr_rules plan base_images workflows package publish workers secret_scan dokploy_api deployments; do python3 tests/$test.py || break; done`. The last one takes some minutes: it starts a server with Dokploy in containers. When a new version of Dokploy comes out, change it there and run it before updating any server.
