@@ -62,6 +62,18 @@ jobs:
       - name: Test what is published on npm, and how
         run: python3 tests/publish.py
 
+      - name: Install pnpm, using the version in packageManager
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: tests/worker/package.json
+
+      - name: Install Wrangler, without running the scripts of its dependencies
+        working-directory: tests/worker
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Test the deployments of a Worker, against an imitation of Cloudflare
+        run: python3 tests/workers.py
+
       - name: Test the secret scan
         run: python3 tests/secret_scan.py
 

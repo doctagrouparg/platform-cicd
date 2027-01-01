@@ -16,18 +16,26 @@ ACTIONLINT = "docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d
 FOLDER = ROOT / ".github" / "workflows"
 # GitHub always gives the first ones, and only the tests change the others.
 NOT_GIVEN = {"GITHUB_OUTPUT", "GITHUB_STEP_SUMMARY", "GITHUB_API_URL", "GITHUB_SERVER_URL", "REGISTRY", "RETRY_SECONDS",
-             "MINUTE", "NPM_CONFIG_REGISTRY"}
-# The same script serves two workflows, and each one uses a part.
+             "MINUTE", "NPM_CONFIG_REGISTRY", "CLOUDFLARE_API_BASE_URL"}
+# The same script serves several workflows, and each one uses a part.
+DOKPLOY = {"DOKPLOY_URL", "DOKPLOY_API_KEY", "DOKPLOY_ENVIRONMENT_ID", "DOKPLOY_COMPOSE_ID"}
 OTHER_PART = {
     ("deploy.yml", "dokploy"): {"REASON"},
     ("rollback.yml", "dokploy"): {"COMMIT", "TREE", "EXECUTION", "IMAGE_DIGEST"},
-    ("deploy.yml", "record"): {"REASON", "PLATFORM"}, ("rollback.yml", "record"): {"PLATFORM"},
+    ("deploy.yml", "record"): {"REASON", "PLATFORM", "FOLDER"}, ("rollback.yml", "record"): {"PLATFORM", "FOLDER"},
+    ("deploy.yml", "plan"): {"FOLDER", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN"},
+    ("deploy-worker.yml", "plan"): DOKPLOY | {"PUBLISH_ONLY"},
+    ("deploy-worker.yml", "worker"): {"REASON", "OLD_SECRETS", "PLATFORM"},
+    ("rollback-worker.yml", "worker"): {"CODE", "COMMIT", "RUN_ATTEMPT", "RUN_NUMBER"},
+    ("deploy-worker.yml", "record"): {"REASON", "PLATFORM"}, ("rollback-worker.yml", "record"): {"PLATFORM"},
 }
 # Who can deploy depends on these. With github.actor, anyone could run again what someone else launched.
 SOURCES = {
     "EVENT": "github.event_name", "REF": "github.ref", "ACTOR": "github.triggering_actor",
     "OWNER": "github.repository_owner", "DEPLOYERS": "vars.PRODUCTION_DEPLOYERS",
 }
+# The names that a script does not read one by one.
+CONSTANTS = ("SECRETS", "VARIABLES", "WORKER_SECRETS")
 report = Report()
 
 
@@ -42,7 +50,7 @@ def read_in(node):
         name = getattr(getattr(call, "func", None), "id", None) or getattr(getattr(call, "func", None), "attr", None)
         if isinstance(call, ast.Call) and name in ("setting", "get") and isinstance(call.args[0], ast.Constant):
             found |= {call.args[0].value} & {str(call.args[0].value).upper()}
-        if isinstance(call, ast.Assign) and call.targets[0].__dict__.get("id") in ("SECRETS", "VARIABLES"):
+        if isinstance(call, ast.Assign) and call.targets[0].__dict__.get("id") in CONSTANTS:
             found |= {item.value for item in call.value.elts}
     return found
 
@@ -81,7 +89,7 @@ for file in sorted(FOLDER.glob("*.yml")):
     report.check(f"{file.name}: no script has an expression pasted in it", "${{" not in "".join(scripts)
                  and len(scripts) == len(re.findall(r"^ {8}run:", text, re.MULTILINE)), *scripts)
     loose = [line.strip() for line in text.splitlines() if re.search(r"^\s*(- )?uses:", line)
-             and not re.search(r"uses: (\./\.github/workflows/\w+\.yml|[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+)$", line)]
+             and not re.search(r"uses: (\./\.github/workflows/[\w-]+\.yml|[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+)$", line)]
     report.check(f"{file.name}: every action is pinned by its SHA, and says its version", not loose, *loose)
     report.check(f"{file.name}: no checkout leaves its credentials",
                  text.count("uses: actions/checkout@") == text.count("persist-credentials: false"))
@@ -98,10 +106,10 @@ for file in sorted(FOLDER.glob("*.yml")):
                          f"missing: {sorted(expected - given)}", f"not read: {sorted(given - expected)}")
 
 readme = (ROOT / "README.md").read_text(encoding="utf-8")
-examples = dict(re.findall(r"`\.github/workflows/(\w+\.yml)`:\n\n```yaml\n(.*?)```", readme, re.DOTALL))
-report.check("the README has the four files", sorted(examples) == ["ci.yml", "deploy.yml", "publish.yml", "rollback.yml"],
-             examples)
-versions = set(re.findall(r"platform-cicd/\.github/workflows/\w+\.yml@(\S+)", readme))
+examples = dict(re.findall(r"`\.github/workflows/([\w-]+\.yml)`:\n\n```yaml\n(.*?)```", readme, re.DOTALL))
+report.check("the README has the six files", sorted(examples) == [
+    "ci.yml", "deploy-worker.yml", "deploy.yml", "publish.yml", "rollback-worker.yml", "rollback.yml"], examples)
+versions = set(re.findall(r"platform-cicd/\.github/workflows/[\w-]+\.yml@(\S+)", readme))
 report.check("all of them use the same version", len(versions) == 1 and re.fullmatch(r"v\d+\.\d+\.\d+", *versions),
              versions)
 with tempfile.TemporaryDirectory() as temporary:
@@ -117,7 +125,7 @@ with tempfile.TemporaryDirectory() as temporary:
         report.check(f"{name} gives the permissions that the shared workflow asks for",
                      permissions(text) == permissions(shared), permissions(text), permissions(shared))
         report.check(f"{name} passes every secret", re.findall(r"^ +(\w+): \$\{\{ secrets\.\1 }}$", text, re.MULTILINE)
-                     == re.findall(r"^ {6}(DOKPLOY_\w+):$", shared, re.MULTILINE), text)
+                     == re.findall(r"^ {6}((?:DOKPLOY|CLOUDFLARE)_\w+):$", shared, re.MULTILINE), text)
         text, count = re.subn(r"uses: \S+/platform-cicd/(\S+)@\S+", r"uses: ./\1", text)
         report.check(f"{name} calls the shared workflow with its name", count == 1 and f"workflows/{name}" in text,
                      text)
@@ -126,8 +134,8 @@ with tempfile.TemporaryDirectory() as temporary:
                            "--workdir=/repo", ACTIONLINT, "-no-color"], capture_output=True, text=True)
     report.check("and they are valid", lint.returncode == 0, lint.stdout, lint.stderr)
     turns = [re.search(r"^concurrency:\n(?: .*\n)+", text, re.MULTILINE)[0]
-             for name, text in examples.items() if name in ("deploy.yml", "rollback.yml")]
-    report.check("a deployment and a rollback wait for each other", turns[0] == turns[1] and "queue: max" in turns[0]
-                 and "inputs.environment" in turns[0], *turns)
+             for name, text in examples.items() if name not in ("ci.yml", "publish.yml")]
+    report.check("a deployment and a rollback wait for each other", len(turns) == 4 and len(set(turns)) == 1
+                 and "queue: max" in turns[0] and "inputs.environment" in turns[0], *turns)
 
 report.finish()

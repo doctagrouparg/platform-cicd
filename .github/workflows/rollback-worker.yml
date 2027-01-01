@@ -1,0 +1,124 @@
+# Goes back to a version of a Cloudflare Worker that already ran in an environment. It does not build anything.
+# It does not run on its own: each repository calls it. This repository is public: no keys, addresses,
+# domains or client names in here.
+name: Shared rollback of a Worker
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "develop, staging or production. It is launched from its branch: develop, staging or master."
+        type: string
+        required: true
+      version:
+        description: "Which one to go back to, of the last three: its version, its commit or its whole tag."
+        type: string
+        required: true
+      reason:
+        description: "Why. It stays in the record."
+        type: string
+        required: true
+      working-directory:
+        description: "The same one as in the deployment: it says which program it is."
+        type: string
+        default: "."
+      old-secrets:
+        description: "Go back also if a secret changed since that version, which still has the old one."
+        type: boolean
+        default: false
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID:
+        description: "The account where the program is."
+      CLOUDFLARE_API_TOKEN:
+        description: "Each environment has its own, and it only edits that Worker."
+
+permissions: {}
+
+jobs:
+  rollback:
+    name: Rollback
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # The record of the last deployment says which Worker it is, and its run, that the record is real.
+      deployments: read
+      actions: read
+    # What a person wrote is never used as a name: if it is wrong, worker.py is the one that says it.
+    # Without "deployment: false", this job would leave a record of its own. With it, GitHub does not create an
+    # environment that is missing: the job fails.
+    environment:
+      name: ${{ (inputs.environment == 'production' || inputs.environment == 'staging') && inputs.environment || 'develop' }}
+      deployment: false
+    outputs:
+      version: ${{ steps.rollback.outputs.version }}
+      commit: ${{ steps.rollback.outputs.commit }}
+      worker: ${{ steps.rollback.outputs.worker }}
+      id: ${{ steps.rollback.outputs.id }}
+      tag: ${{ steps.rollback.outputs.tag }}
+      previous: ${{ steps.rollback.outputs.previous }}
+      previous-id: ${{ steps.rollback.outputs.previous-id }}
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Go back to it
+        id: rollback
+        # What a person writes comes in as variables, never pasted into the script.
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+          FOLDER: ${{ inputs.working-directory }}
+          OLD_SECRETS: ${{ inputs.old-secrets }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          DEPLOYERS: ${{ vars.PRODUCTION_DEPLOYERS }}
+          REPO: ${{ github.repository }}
+          PLATFORM: ${{ job.workflow_repository }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: python3 platform-cicd/scripts/worker.py rollback
+
+  record:
+    name: Record
+    needs: rollback
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # GitHub keeps each record as a deployment.
+      deployments: write
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Leave the record, also if it failed
+        env:
+          ACTION: rollback
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+          FOLDER: ${{ inputs.working-directory }}
+          NEEDS: ${{ toJSON(needs) }}
+          COMMIT: ${{ github.sha }}
+          ACTOR: ${{ github.triggering_actor }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 platform-cicd/scripts/record.py
