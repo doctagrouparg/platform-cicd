@@ -1,12 +1,13 @@
 """Decides whether a deployment can go on, and which commit it builds. Nothing is built before this."""
 import re
 
-from common import Rejected, Repository, check_launch, output, run, setting
+from common import Rejected, Repository, check_launch, output, run, setting, worker_folder
 from github import GitHub
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 SECRETS = ("DOKPLOY_URL", "DOKPLOY_API_KEY")
 VARIABLES = ("DOKPLOY_ENVIRONMENT_ID", "DOKPLOY_COMPOSE_ID")
+WORKER_SECRETS = ("CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_API_TOKEN")
 
 
 def check_version(environment, version):
@@ -19,6 +20,12 @@ def check_version(environment, version):
 
 def check_server(environment):
     """Better to know it now than after building. Of each one, only whether it has a value gets here."""
+    if worker_folder():
+        missing = [name for name in WORKER_SECRETS if setting(name) != "true"]
+        if missing:
+            raise Rejected(f"The {environment} environment does not have {' nor '.join(missing)}. Add them in Settings, "
+                           "Environments, as secrets. The workflow of the project passes each one by its name.")
+        return
     missing = [name for name in SECRETS + VARIABLES if setting(name) != "true"]
     if missing:
         raise Rejected(f"The {environment} environment does not have {', '.join(missing)}. Add them in Settings, "
@@ -34,8 +41,8 @@ def check_production(repository, github, version):
     if not repository.contains(repository.branch("master"), commit):
         raise Rejected(f"The tag {version} is not on master.")
 
-    in_staging = list(github.records("staging", "deploy"))
-    in_develop = list(github.records("develop", "deploy"))
+    in_staging = list(github.records("staging", "deploy", worker_folder()))
+    in_develop = list(github.records("develop", "deploy", worker_folder()))
     develop = repository.branch("develop")
 
     def validated(content):

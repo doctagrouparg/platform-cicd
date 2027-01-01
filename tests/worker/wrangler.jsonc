@@ -1,0 +1,16 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "shop-images",
+  "main": "src/index.js",
+  "compatibility_date": "2026-12-17",
+  "send_metrics": false,
+  "workers_dev": false,
+  "preview_urls": false,
+  // What this has is only for each machine. Each environment says its own.
+  "vars": { "APP_ENV": "local" },
+  "env": {
+    "develop": { "vars": { "APP_ENV": "develop" } },
+    "staging": { "vars": { "APP_ENV": "staging" } },
+    "production": { "vars": { "APP_ENV": "production" } }
+  }
+}

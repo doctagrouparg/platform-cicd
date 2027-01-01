@@ -1,0 +1,207 @@
+# Deploys a program to Cloudflare Workers, in one environment. A person launches it, from the branch of that
+# environment. It does not run on its own: each repository calls it. This repository is public: no keys, addresses,
+# domains or client names in here.
+name: Shared deploy of a Worker
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "develop, staging or production. It is launched from its branch: develop, staging or master."
+        type: string
+        required: true
+      version:
+        description: "Only for production: the tag to deploy, like v1.5.0. It has to be on master."
+        type: string
+        default: ""
+      working-directory:
+        description: "Folder that contains package.json and the configuration of Wrangler. All the program is in it."
+        type: string
+        default: "."
+      build:
+        description: "Also run pnpm run build in the checks."
+        type: boolean
+        default: true
+    # They live in each GitHub environment. The caller passes them by name: if one is missing, plan.py says which.
+    secrets:
+      CLOUDFLARE_ACCOUNT_ID:
+        description: "The account where the program is."
+      CLOUDFLARE_API_TOKEN:
+        description: "Each environment has its own, and it only edits that Worker."
+
+permissions: {}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # What was deployed to Staging and to Development, and the runs that did it.
+      deployments: read
+      actions: read
+    # What a person wrote is never used as a name: if it is wrong, plan.py is the one that says it.
+    # Without "deployment: false", each of these jobs would leave a record of its own. With it, GitHub does not
+    # create an environment that is missing: the job fails.
+    environment:
+      name: ${{ (inputs.environment == 'production' || inputs.environment == 'staging') && inputs.environment || 'develop' }}
+      deployment: false
+    outputs:
+      commit: ${{ steps.plan.outputs.commit }}
+      tree: ${{ steps.plan.outputs.tree }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Check out the project with its full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: code
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check who launched it, from where, and what will be deployed
+        id: plan
+        # What a person writes comes in as variables, never pasted into the script.
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          FOLDER: ${{ inputs.working-directory }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          COMMIT: ${{ github.sha }}
+          ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          DEPLOYERS: ${{ vars.PRODUCTION_DEPLOYERS }}
+          REPO: ${{ github.repository }}
+          PLATFORM: ${{ job.workflow_repository }}
+          CODE: code
+          GITHUB_TOKEN: ${{ github.token }}
+          # Only whether each one has a value.
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID != '' }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+        run: python3 platform-cicd/scripts/plan.py
+
+  checks:
+    name: Checks
+    needs: plan
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      working-directory: ${{ inputs.working-directory }}
+      build: ${{ inputs.build }}
+      ref: ${{ needs.plan.outputs.commit }}
+
+  deploy:
+    name: Deploy
+    needs: [plan, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      # What the last deployment left, to know if something changed since then.
+      deployments: read
+    environment:
+      name: ${{ (inputs.environment == 'production' || inputs.environment == 'staging') && inputs.environment || 'develop' }}
+      deployment: false
+    outputs:
+      worker: ${{ steps.deploy.outputs.worker }}
+      id: ${{ steps.deploy.outputs.id }}
+      tag: ${{ steps.deploy.outputs.tag }}
+      previous: ${{ steps.deploy.outputs.previous }}
+      previous-id: ${{ steps.deploy.outputs.previous-id }}
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Check out the code that was checked
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          path: code
+          persist-credentials: false
+
+      - name: Install pnpm, using the version in packageManager
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          package_json_file: code/${{ inputs.working-directory }}/package.json
+
+      - name: Install Node.js, using the version in engines
+        # Without the cache: this job has a key, and any other workflow can write there.
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: code/${{ inputs.working-directory }}/package.json
+          package-manager-cache: false
+
+      - name: Install dependencies without running their scripts
+        working-directory: code/${{ inputs.working-directory }}
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Deploy it with Wrangler
+        id: deploy
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
+          FOLDER: ${{ inputs.working-directory }}
+          CODE: code
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          ACTOR: ${{ github.triggering_actor }}
+          OWNER: ${{ github.repository_owner }}
+          DEPLOYERS: ${{ vars.PRODUCTION_DEPLOYERS }}
+          REPO: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_TOKEN: ${{ github.token }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        # With exec, a cancellation reaches the script, and it goes back to the previous version.
+        run: exec python3 platform-cicd/scripts/worker.py deploy
+
+  record:
+    name: Record
+    needs: [plan, checks, deploy]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      # GitHub keeps each record as a deployment.
+      deployments: write
+    steps:
+      - name: Check out the scripts, in the same version as this workflow
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: platform-cicd
+          persist-credentials: false
+
+      - name: Leave the record, also if it failed
+        env:
+          ACTION: deploy
+          ENVIRONMENT: ${{ inputs.environment }}
+          VERSION: ${{ inputs.version }}
+          FOLDER: ${{ inputs.working-directory }}
+          NEEDS: ${{ toJSON(needs) }}
+          COMMIT: ${{ github.sha }}
+          ACTOR: ${{ github.triggering_actor }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 platform-cicd/scripts/record.py
